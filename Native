@@ -1,0 +1,1653 @@
+--[[ Support S || Southern Native Fishing (v2.0)
+     Auto Fishing + Island Boat Autopilot + Auto Sell at Pier + Auto Refuel + Low-Value Fish Filter
+]]
+
+local genv = (getgenv and getgenv()) or _G
+if type(genv._SupportS_Fish_Cleanup) == "function" then
+    pcall(genv._SupportS_Fish_Cleanup)
+    task.wait(0.2)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local VirtualUser = game:GetService("VirtualUser")
+local VIM = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Remotes = require(Shared:WaitForChild("Remotes"))
+local CastRules = require(Shared:WaitForChild("CastRules"))
+local ReelSim = require(Shared:WaitForChild("ReelSim"))
+local FishMath = require(Shared:WaitForChild("FishMath"))
+local FishCfg = require(Shared:WaitForChild("Config"):WaitForChild("Fish"))
+local FishingCfg = require(Shared:WaitForChild("Config"):WaitForChild("Fishing"))
+local OrchardCfg = require(Shared:WaitForChild("Config"):WaitForChild("Orchard"))
+local RubberJobCfg = require(Shared:WaitForChild("Config"):WaitForChild("RubberJob"))
+local Minigame = require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Fishing"):WaitForChild("Minigame"))
+
+local connections, threads = {}, {}
+local cleanedUp = false
+local Library
+local origRun = Minigame.run
+local origStep = ReelSim.step
+
+local function trackConn(c) if c then table.insert(connections, c) end return c end
+local function trackThread(fn) local t = task.spawn(fn) table.insert(threads, t) return t end
+
+--// Island & Pier Coordinates + Safe Sea Waypoints (avoids Plots/Island/Shore)
+local Islands = {
+    ["เกาะตาปูน (รายได้สูงสุด · ระยะทางไกล ใช้น้ำมันมาก)"] = {
+        pos = Vector3.new(1490, 0, 1050), arriveR = 90, boatLvl = 1,
+        route = { Vector3.new(720, 0, -180), Vector3.new(980, 0, 380), Vector3.new(1490, 0, 1050) },
+    },
+    ["เกาะหิน (Rock Island · เรือ Lv.1+)"] = {
+        pos = Vector3.new(223, 0, -752), arriveR = 95, boatLvl = 1,
+        route = { Vector3.new(223, 0, -180), Vector3.new(223, 0, -752) },
+    },
+    ["ป่าชายเลน (Mangrove · เรือ Lv.1+)"] = {
+        pos = Vector3.new(-540, 0, 760), arriveR = 65, boatLvl = 1,
+        route = { Vector3.new(-760, 0, -180), Vector3.new(-760, 0, 480), Vector3.new(-540, 0, 760) },
+    },
+    ["เขตห้ามจับ (Illegal Zone · เรือ Lv.1+)"] = {
+        pos = Vector3.new(1440, 0, -110), arriveR = 80, boatLvl = 1,
+        route = { Vector3.new(720, 0, -180), Vector3.new(1440, 0, -110) },
+    },
+    ["ทะเลลึก (Deep Sea · เรือ Lv.2+)"] = {
+        pos = Vector3.new(220, 0, -1650), arriveR = 90, boatLvl = 2,
+        route = { Vector3.new(220, 0, -180), Vector3.new(220, 0, -1650) },
+    },
+    ["ทะเลลึกไกล (Far Deep · เรือ Lv.3+)"] = {
+        pos = Vector3.new(220, 0, -1950), arriveR = 90, boatLvl = 3,
+        route = { Vector3.new(220, 0, -180), Vector3.new(220, 0, -1950) },
+    },
+}
+local IslandList = {
+    "เกาะตาปูน (รายได้สูงสุด · ระยะทางไกล ใช้น้ำมันมาก)",
+    "เกาะหิน (Rock Island · เรือ Lv.1+)",
+    "ป่าชายเลน (Mangrove · เรือ Lv.1+)",
+    "เขตห้ามจับ (Illegal Zone · เรือ Lv.1+)",
+    "ทะเลลึก (Deep Sea · เรือ Lv.2+)",
+    "ทะเลลึกไกล (Far Deep · เรือ Lv.3+)",
+}
+
+local PierPoints = {
+    FishMoor = Vector3.new(7, 0, -79),
+    FishApproach = Vector3.new(7, 0, -150),
+    FishPierStand = Vector3.new(7, 6.5, -52),
+    FishBuyer = Vector3.new(-21, 6, -29),
+    PumpMoor = Vector3.new(7, 0, -79),
+    PumpApproach = Vector3.new(7, 0, -150),
+    PumpStand = Vector3.new(28, 6, -33),
+}
+
+local State = {
+    -- Auto Fishing
+    AutoFish = false,
+    AutoRelease = true,
+    MinHook = 200,
+    MaxHook = 700,
+    MaxPerHour = 420,
+    BreakChance = 0,
+    CastPower = 85,
+
+    -- Island Fishing
+    SelectedIsland = IslandList[1],
+    AutoIsland = false,
+    SellAtPier = true,
+    SellBucket = true,
+    AutoRefuel = true,
+    RefuelBelow = 8,
+    UnstuckHop = true,
+    ReleaseLowValue = false,
+    MinFishPrice = 150,
+
+    -- Rubber Tapping Job (งานกรีดยาง)
+    AutoRubber = false,
+    AutoStartRubberShift = true,
+    RubberDelay = 1.0,
+    RubberStatus = "Idle",
+    RubberTapped = 0,
+
+    -- System
+    AntiAFK = true,
+
+    -- Runtime
+    Status = "Idle",
+    IslandStatus = "Idle",
+    Caught = 0,
+    Lost = 0,
+    Released = 0,
+    ReleasedLow = 0,
+    TripsSold = 0,
+    LastFishInfo = "-",
+    CatchTimes = {},
+}
+
+local function notify(title, content, duration)
+    if Library and type(Library.Notify) == "function" then
+        pcall(function() Library:Notify({ Title = tostring(title), Content = tostring(content), Duration = duration or 3 }) end)
+    end
+end
+
+local function getChar()
+    local c = LocalPlayer.Character
+    return c, c and c:FindFirstChild("HumanoidRootPart"), c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function getMyBoat()
+    local veh = workspace:FindFirstChild("Vehicles")
+    if not veh then return nil end
+    local b = veh:FindFirstChild("Boat_" .. LocalPlayer.UserId)
+    if b and b:IsA("Model") and b.PrimaryPart then return b end
+    return nil
+end
+
+local function getBoatFuel(boat)
+    if not boat then return 0, 20 end
+    return tonumber(boat:GetAttribute("Fuel")) or 0, tonumber(boat:GetAttribute("FuelCapacity")) or 20
+end
+
+local function getBoatCrate(boat)
+    if not boat then return 0, 8 end
+    return tonumber(boat:GetAttribute("CrateFish")) or 0, tonumber(boat:GetAttribute("CrateCap")) or 8
+end
+
+local function findRod()
+    local c = LocalPlayer.Character
+    for _, container in ipairs({ c, LocalPlayer:FindFirstChild("Backpack") }) do
+        if container then
+            for _, t in ipairs(container:GetChildren()) do
+                if t:IsA("Tool") and t:GetAttribute("RodLevel") then return t end
+            end
+        end
+    end
+    return nil
+end
+
+local function equipRod()
+    local rod = findRod()
+    local c, _, hum = getChar()
+    if not (rod and hum) then return nil end
+    if rod.Parent ~= c then hum:EquipTool(rod) task.wait(0.35) end
+    return rod.Parent == c and rod or nil
+end
+
+local function castBlocked()
+    local c, hrp = getChar()
+    if not hrp then return "no character" end
+    return CastRules.why(LocalPlayer, c, nil, CastRules.nearHole(hrp.Position))
+end
+
+local function perHour()
+    local now, n = os.clock(), 0
+    local keep = {}
+    for _, t in ipairs(State.CatchTimes) do
+        if now - t < 3600 then n += 1 table.insert(keep, t) end
+    end
+    State.CatchTimes = keep
+    return n
+end
+
+local function distXZ(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function waitUntil(cond, timeout)
+    local t = os.clock()
+    while not cleanedUp and os.clock() - t < timeout do
+        if cond() then return true end
+        task.wait(0.05)
+    end
+    return false
+end
+
+local function triggerPrompt(prompt)
+    if not (prompt and prompt:IsA("ProximityPrompt")) then return false end
+    if type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, prompt)
+        return true
+    end
+    return false
+end
+
+local function ensureUnseated(boat)
+    local _, _, hum = getChar()
+    if not hum then return false end
+    if not hum.SeatPart then return true end
+    local seat = hum.SeatPart
+    if seat and seat:IsA("VehicleSeat") then
+        seat.Disabled = true
+    end
+    for _ = 1, 6 do
+        if not hum.SeatPart then break end
+        hum.Sit = false
+        hum.Jump = true
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+        pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+        task.wait(0.1)
+        pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+        task.wait(0.3)
+    end
+    if seat and seat:IsA("VehicleSeat") then
+        task.delay(1.2, function()
+            if seat and seat.Parent then seat.Disabled = false end
+        end)
+    end
+    return hum.SeatPart == nil
+end
+
+local function moveCharTo(pos, yOffset)
+    local c, hrp, hum = getChar()
+    if not (c and hrp and hum) then return false end
+    -- NEVER PivotTo while still seated on a VehicleSeat (otherwise the entire boat teleports with the player!)
+    if hum.SeatPart then
+        if not ensureUnseated(getMyBoat()) then
+            return false
+        end
+        task.wait(0.15)
+    end
+    if hum.SeatPart then return false end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    c:PivotTo(CFrame.new(pos + Vector3.new(0, yOffset or 2.5, 0)))
+    task.wait(0.25)
+    return true
+end
+
+local activeBoatTask = 0
+local function nextBoatTask()
+    activeBoatTask += 1
+    return activeBoatTask
+end
+
+local function boardBoat(boat)
+    if not boat then return false end
+    local seat = boat:FindFirstChild("DriverSeat", true)
+    if not (seat and seat:IsA("VehicleSeat")) then return false end
+    seat.Disabled = false
+    local _, _, hum = getChar()
+    if not hum then return false end
+    if hum.SeatPart == seat then return true end
+
+    hum:UnequipTools()
+    moveCharTo(seat.Position + Vector3.new(0, 2, 0))
+    task.wait(0.25)
+
+    local prompt = seat:FindFirstChild("VehicleMountPrompt")
+    for _ = 1, 6 do
+        if hum.SeatPart == seat then return true end
+        if prompt then triggerPrompt(prompt) end
+        pcall(function() seat:Sit(hum) end)
+        task.wait(0.4)
+    end
+    return hum.SeatPart == seat
+end
+
+local heldKeys = {}
+local function setKey(keyCode, down)
+    if heldKeys[keyCode] == down then return end
+    heldKeys[keyCode] = down
+    pcall(function() VIM:SendKeyEvent(down, keyCode, false, game) end)
+end
+local function releaseDriveKeys()
+    setKey(Enum.KeyCode.W, false)
+    setKey(Enum.KeyCode.S, false)
+    setKey(Enum.KeyCode.A, false)
+    setKey(Enum.KeyCode.D, false)
+end
+
+local function dismountBoat(boat, standOnPierPos)
+    releaseDriveKeys()
+    local _, hrp, hum = getChar()
+    if not (hum and hrp) then return false end
+    -- Wait for boat to slow down before unseating
+    if boat then
+        local t0 = os.clock()
+        while (tonumber(boat:GetAttribute("Speed")) or 0) > 6 and os.clock() - t0 < 1.5 do
+            setKey(Enum.KeyCode.S, true)
+            task.wait(0.1)
+        end
+        setKey(Enum.KeyCode.S, false)
+    end
+    if not ensureUnseated(boat) then
+        return false
+    end
+    -- Move character away from DriverSeat only AFTER confirmed unseated
+    if standOnPierPos then
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        LocalPlayer.Character:PivotTo(CFrame.new(standOnPierPos + Vector3.new(0, 2.5, 0)))
+        task.wait(0.25)
+    elseif boat and boat.PrimaryPart then
+        local p = (boat.PrimaryPart.CFrame * CFrame.new(0, 3.8, -5)).Position
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        LocalPlayer.Character:PivotTo(CFrame.new(p))
+        task.wait(0.25)
+    end
+    return true
+end
+
+local function probeObstacle(boat, root, fwd)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = { boat }
+    if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
+    params.FilterDescendantsInstances = ignore
+    params.IgnoreWater = true
+
+    local origin = Vector3.new(root.Position.X, 2.5, root.Position.Z) + fwd * 8
+    local leftDir = (CFrame.Angles(0, math.rad(35), 0) * fwd).Unit
+    local rightDir = (CFrame.Angles(0, math.rad(-35), 0) * fwd).Unit
+
+    local rC = workspace:Raycast(origin, fwd * 36, params)
+    local rL = workspace:Raycast(origin, leftDir * 30, params)
+    local rR = workspace:Raycast(origin, rightDir * 30, params)
+
+    local dC = rC and rC.Distance or 999
+    local dL = rL and rL.Distance or 999
+    local dR = rR and rR.Distance or 999
+    return dC, dL, dR
+end
+
+local function driveBoatWaypoint(boat, seat, root, targetPos, arriveRadius, statusLabel, checkCancel, slowApproach)
+    local radius = arriveRadius or 35
+    local startT = os.clock()
+    local stuckT = os.clock()
+    local lastPos = root.Position
+
+    while not cleanedUp and os.clock() - startT < 150 do
+        if checkCancel and checkCancel() then
+            releaseDriveKeys()
+            return false
+        end
+        local _, _, hum = getChar()
+        if not hum or hum.SeatPart ~= seat then
+            releaseDriveKeys()
+            State.IslandStatus = "หยุดนำทาง (ลงจากเรือแล้ว)"
+            return false
+        end
+
+        local fuel = getBoatFuel(boat)
+        if fuel <= 0.1 then
+            releaseDriveKeys()
+            State.IslandStatus = "น้ำมันเรือหมด!"
+            return false
+        end
+
+        local curPos = root.Position
+        local d = distXZ(curPos, targetPos)
+        local spd = tonumber(boat:GetAttribute("Speed")) or 0
+        State.IslandStatus = string.format("%s (%.0fm)", statusLabel or "กำลังขับเรือ", d)
+
+        if d <= radius then
+            -- Smooth brake to a full stop so momentum never pushes boat onto the pier/rocks
+            setKey(Enum.KeyCode.W, false)
+            setKey(Enum.KeyCode.A, false)
+            setKey(Enum.KeyCode.D, false)
+            local bStart = os.clock()
+            while (tonumber(boat:GetAttribute("Speed")) or 0) > 3 and os.clock() - bStart < 1.4 do
+                setKey(Enum.KeyCode.S, true)
+                task.wait(0.1)
+            end
+            setKey(Enum.KeyCode.S, false)
+            return true
+        end
+
+        local toTarget = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z).Unit
+        local fwd = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+        if fwd.Magnitude < 0.01 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+
+        local crossY = fwd.X * toTarget.Z - fwd.Z * toTarget.X
+        local dot = fwd:Dot(toTarget)
+        local angle = math.atan2(crossY, dot)
+
+        local dC, dL, dR = probeObstacle(boat, root, fwd)
+
+        -- Stuck or very close wall ahead -> hop boat forward over obstacle (or reverse if disabled)
+        if (curPos - lastPos).Magnitude > 3.5 then
+            lastPos = curPos
+            stuckT = os.clock()
+        end
+
+        if dC < 10 or os.clock() - stuckT > 2.8 then
+            if State.UnstuckHop and not (slowApproach and d < 100) then
+                State.IslandStatus = "เรือติด · วาร์ปข้ามสิ่งกีดขวาง..."
+                releaseDriveKeys()
+                local hopDist = math.min(45, math.max(28, d - radius * 0.5))
+                local hopPos = Vector3.new(curPos.X + toTarget.X * hopDist, 1.2, curPos.Z + toTarget.Z * hopDist)
+                local lookAt = Vector3.new(targetPos.X, 1.2, targetPos.Z)
+                pcall(function()
+                    boat:PivotTo(CFrame.lookAt(hopPos, lookAt))
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                end)
+                task.wait(0.35)
+                stuckT = os.clock()
+                lastPos = root.Position
+            else
+                local turnRight = dR >= dL
+                setKey(Enum.KeyCode.W, false)
+                setKey(Enum.KeyCode.S, true)
+                setKey(Enum.KeyCode.D, not turnRight)
+                setKey(Enum.KeyCode.A, turnRight)
+                task.wait(0.9)
+                setKey(Enum.KeyCode.S, false)
+                stuckT = os.clock()
+                lastPos = root.Position
+            end
+        elseif dC < 34 then
+            -- Obstacle ahead: slow down & steer smoothly toward open water
+            setKey(Enum.KeyCode.S, false)
+            setKey(Enum.KeyCode.W, spd < 22)
+            if dR >= dL then
+                setKey(Enum.KeyCode.D, true)
+                setKey(Enum.KeyCode.A, false)
+            else
+                setKey(Enum.KeyCode.A, true)
+                setKey(Enum.KeyCode.D, false)
+            end
+        else
+            -- Progressive speed control when approaching final dock/island
+            if slowApproach and d < 95 then
+                local targetSpd = d < 45 and 11 or 24
+                if spd > targetSpd + 12 then
+                    setKey(Enum.KeyCode.W, false)
+                    setKey(Enum.KeyCode.S, true)
+                elseif spd > targetSpd then
+                    setKey(Enum.KeyCode.W, false)
+                    setKey(Enum.KeyCode.S, false)
+                else
+                    setKey(Enum.KeyCode.S, false)
+                    setKey(Enum.KeyCode.W, true)
+                end
+            else
+                setKey(Enum.KeyCode.S, false)
+                setKey(Enum.KeyCode.W, true)
+            end
+
+            if angle > 0.14 then
+                setKey(Enum.KeyCode.D, true)
+                setKey(Enum.KeyCode.A, false)
+            elseif angle < -0.14 then
+                setKey(Enum.KeyCode.A, true)
+                setKey(Enum.KeyCode.D, false)
+            else
+                setKey(Enum.KeyCode.A, false)
+                setKey(Enum.KeyCode.D, false)
+            end
+        end
+
+        task.wait(0.08)
+    end
+
+    releaseDriveKeys()
+    return false
+end
+
+local function buildSafeRoute(startPos, targetPos, customRoute)
+    local wps = {}
+    -- 1. If starting right in front of Pier 1 / Pier 2 (Z: -120..-55), first go straight south to open sea (Z = -180)
+    if startPos.Z >= -120 and startPos.Z <= -55 and startPos.X > -210 and startPos.X < 630 then
+        table.insert(wps, Vector3.new(startPos.X, 0, -180))
+    -- 2. If starting inside the Raft/Plot/Village box (Z > -55), exit sideways out of the raft zone first
+    elseif startPos.X > -210 and startPos.X < 630 and startPos.Z > -55 and startPos.Z < 380 then
+        if startPos.X < 50 then
+            table.insert(wps, Vector3.new(-240, 0, startPos.Z))
+            table.insert(wps, Vector3.new(-240, 0, -180))
+        elseif startPos.X > 380 then
+            table.insert(wps, Vector3.new(680, 0, startPos.Z))
+            table.insert(wps, Vector3.new(680, 0, -180))
+        else
+            table.insert(wps, Vector3.new(startPos.X, 0, -180))
+        end
+    elseif startPos.Z > 150 and targetPos.Z < 0 then
+        -- Returning from East/West side of the main island -> go around outside
+        if startPos.X > 460 then
+            table.insert(wps, Vector3.new(720, 0, -180))
+        elseif startPos.X < -440 then
+            table.insert(wps, Vector3.new(-760, 0, -180))
+        end
+    end
+
+    if customRoute then
+        for _, wp in ipairs(customRoute) do
+            table.insert(wps, wp)
+        end
+    else
+        if targetPos.Z > -100 and targetPos.Z < 100 and math.abs(targetPos.X) < 500 then
+            table.insert(wps, Vector3.new(targetPos.X, 0, -150))
+        end
+        table.insert(wps, targetPos)
+    end
+    return wps
+end
+
+local function driveBoatTo(targetPos, arriveRadius, statusLabel, checkCancel, customRoute)
+    local boat = getMyBoat()
+    if not boat then
+        State.IslandStatus = "ไม่พบเรือ (ต้องมีเรือจอดที่ท่า)"
+        return false
+    end
+    if not boardBoat(boat) then
+        State.IslandStatus = "ขึ้นเรือไม่ได้"
+        return false
+    end
+
+    local seat = boat:FindFirstChild("DriverSeat", true)
+    local root = boat.PrimaryPart
+    if not (seat and root) then return false end
+
+    -- If boat bow is facing directly into the pier/obstacle right at departure, reverse out into open water first
+    local fwd = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+    if fwd.Magnitude > 0.01 then
+        local dC = probeObstacle(boat, root, fwd.Unit)
+        if dC < 26 then
+            State.IslandStatus = "ถอยออกจากท่า..."
+            setKey(Enum.KeyCode.W, false)
+            setKey(Enum.KeyCode.S, true)
+            setKey(Enum.KeyCode.D, true)
+            task.wait(1.8)
+            releaseDriveKeys()
+            task.wait(0.25)
+        end
+    end
+
+    local route = buildSafeRoute(root.Position, targetPos, customRoute)
+    for i, wp in ipairs(route) do
+        local isLast = (i == #route)
+        local r = isLast and (arriveRadius or 35) or 55
+        local ok = driveBoatWaypoint(boat, seat, root, wp, r, statusLabel, checkCancel, isLast)
+        if not ok then
+            releaseDriveKeys()
+            return false
+        end
+    end
+
+    releaseDriveKeys()
+    task.wait(0.5)
+    return true
+end
+
+--// Refuel Boat at Pier 1 Pump
+local function refuelBoatAtPier(checkCancel)
+    local boat = getMyBoat()
+    if not boat then return false end
+    local fuel, cap = getBoatFuel(boat)
+    if fuel >= cap - 0.5 then
+        State.IslandStatus = "น้ำมันเต็มอยู่แล้ว"
+        return true
+    end
+
+    State.IslandStatus = "ขับเรือไปปั๊มน้ำมัน..."
+    local dPump = distXZ(boat.PrimaryPart.Position, PierPoints.PumpMoor)
+    if dPump > 18 then
+        local route = { PierPoints.PumpApproach, PierPoints.PumpMoor }
+        if not driveBoatTo(PierPoints.PumpMoor, 12, "ไปจุดจอดเติมน้ำมัน", checkCancel, route) then
+            return false
+        end
+    end
+
+    if not dismountBoat(boat, PierPoints.PumpStand) then return false end
+    local seat = boat:FindFirstChild("DriverSeat", true)
+    if seat and seat:IsA("VehicleSeat") then seat.Disabled = true end
+    State.IslandStatus = "กำลังหยิบสายน้ำมัน..."
+
+    local pumpPrompt = workspace:FindFirstChild("Map")
+        and workspace.Map:FindFirstChild("Village")
+        and workspace.Map.Village:FindFirstChild("FuelStall")
+        and workspace.Map.Village.FuelStall:FindFirstChild("FuelPump_A")
+        and workspace.Map.Village.FuelStall.FuelPump_A:FindFirstChild("HosePrompt", true)
+
+    local refuelPrompt = boat:FindFirstChild("RefuelPrompt", true)
+
+    if pumpPrompt and refuelPrompt then
+        -- Pick up fuel nozzle at pump
+        moveCharTo(PierPoints.PumpStand, 1.5)
+        task.wait(0.35)
+        triggerPrompt(pumpPrompt)
+        task.wait(0.75)
+
+        -- Move right next to boat's FuelCap (within REFUEL_DISTANCE = 7) and trigger refuel
+        local capPart = refuelPrompt.Parent
+        local function moveToCap()
+            if capPart and capPart:IsA("BasePart") then
+                moveCharTo(capPart.Position, 1.5)
+            else
+                moveCharTo(boat.PrimaryPart.Position, 2.5)
+            end
+        end
+        moveToCap()
+        task.wait(0.4)
+        triggerPrompt(refuelPrompt)
+
+        local t0 = os.clock()
+        while not cleanedUp and os.clock() - t0 < 28 do
+            local curFuel, curCap = getBoatFuel(boat)
+            State.IslandStatus = string.format("เติมน้ำมัน %.1f/%.0f L", curFuel, curCap)
+            if curFuel >= curCap - 0.4 then break end
+            if LocalPlayer:GetAttribute("FuelRefueling") ~= true and os.clock() - t0 > 1.8 then
+                moveToCap()
+                task.wait(0.25)
+                triggerPrompt(refuelPrompt)
+            end
+            task.wait(0.5)
+        end
+
+        -- Hang hose back up
+        moveCharTo(PierPoints.PumpStand, 1.5)
+        task.wait(0.35)
+        triggerPrompt(pumpPrompt)
+        task.wait(0.45)
+        if seat and seat:IsA("VehicleSeat") then seat.Disabled = false end
+        State.IslandStatus = "เติมน้ำมันเสร็จแล้ว!"
+        return true
+    end
+
+    if seat and seat:IsA("VehicleSeat") then seat.Disabled = false end
+    State.IslandStatus = "หาหัวจ่ายน้ำมันไม่เจอ"
+    return false
+end
+
+local function findBucketTool()
+    local c = LocalPlayer.Character
+    for _, container in ipairs({ c, LocalPlayer:FindFirstChild("Backpack") }) do
+        if container then
+            for _, t in ipairs(container:GetChildren()) do
+                if t:IsA("Tool") and (t:GetAttribute("FishBucketItem") == true or t.Name == "Fish bucket") then
+                    return t
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function isCarryingBoatCrate()
+    return LocalPlayer:GetAttribute("Carrying") == "FishCrate" and (tonumber(LocalPlayer:GetAttribute("CrateFromBoat")) or 0) > 0
+end
+
+local function hasFishToSell(boat)
+    local cr = getBoatCrate(boat)
+    local bCnt = State.SellBucket and (tonumber(LocalPlayer:GetAttribute("BucketCount")) or 0) or 0
+    return cr > 0 or isCarryingBoatCrate() or bCnt > 0
+end
+
+--// Sell Boat Crate & Fish Bucket at Pier 1 Fish Buyer
+local function sellAtPierBuyer(checkCancel)
+    local boat = getMyBoat()
+    if not boat then return false end
+
+    if not hasFishToSell(boat) then
+        State.IslandStatus = "ไม่มีปลาในลังหรือถังให้ขาย"
+        return true
+    end
+
+    State.IslandStatus = "ขับเรือกลับท่าขายปลา..."
+    local dPier = distXZ(boat.PrimaryPart.Position, PierPoints.FishMoor)
+    if dPier > 18 then
+        local route = { PierPoints.FishApproach, PierPoints.FishMoor }
+        if not driveBoatTo(PierPoints.FishMoor, 12, "กลับจุดจอดขายปลา", checkCancel, route) then
+            return false
+        end
+    end
+
+    if not dismountBoat(boat, PierPoints.FishPierStand) then return false end
+    local soldAnything = false
+
+    -- 1. Sell Boat Crate(s)
+    local loops = 0
+    while not cleanedUp and loops < 4 do
+        loops += 1
+        local curCrate = getBoatCrate(boat)
+        local alreadyCarrying = (LocalPlayer:GetAttribute("Carrying") == "FishCrate") and ((tonumber(LocalPlayer:GetAttribute("CrateFromBoat")) or 0) > 0)
+        if curCrate <= 0 and not alreadyCarrying then break end
+
+        if not alreadyCarrying then
+            State.IslandStatus = string.format("ยกลังปลา (%d ตัว) ไปขาย...", curCrate)
+            local seat = boat:FindFirstChild("DriverSeat", true)
+            if seat and seat:IsA("VehicleSeat") then seat.Disabled = true end
+            local crateObj = boat:FindFirstChild("BoatCrate") or boat:FindFirstChild("BoatCrate1")
+            local standPos = crateObj and (crateObj:GetPivot().Position + Vector3.new(0, 3.2, 0)) or (boat.PrimaryPart.CFrame * CFrame.new(0, 3.6, -4.5)).Position
+            moveCharTo(standPos)
+            task.wait(0.35)
+            local okLift, resLift = pcall(function() return Remotes.get("BoatCrate"):InvokeServer("Lift", 1) end)
+            if seat and seat:IsA("VehicleSeat") then seat.Disabled = false end
+            if not (okLift and type(resLift) == "table" and resLift.ok) then
+                break
+            end
+        end
+
+        local buyerPos = PierPoints.FishBuyer
+        local buyerNpc = workspace:FindFirstChild("RoleNPCs") and workspace.RoleNPCs:FindFirstChild("NPC_fish_buyer")
+        if buyerNpc then buyerPos = buyerNpc:GetPivot().Position end
+
+        moveCharTo(buyerPos + Vector3.new(-2.5, 0, -2), 1.5)
+        task.wait(1.4)
+
+        local okS, resS
+        for _ = 1, 4 do
+            if cleanedUp then break end
+            moveCharTo(buyerPos + Vector3.new(-2.5, 0, -2), 1.5)
+            okS, resS = pcall(function() return Remotes.get("CounterSale"):InvokeServer("Start", "boat") end)
+            if okS and type(resS) == "table" and resS.ok then
+                break
+            end
+            task.wait(1.2)
+        end
+
+        if okS and type(resS) == "table" and resS.ok then
+            task.wait(1.0)
+            local okC, resC
+            for _ = 1, 3 do
+                okC, resC = pcall(function() return Remotes.get("CounterSale"):InvokeServer("Confirm") end)
+                if okC and type(resC) == "table" and resC.ok then
+                    soldAnything = true
+                    break
+                end
+                task.wait(0.8)
+            end
+            task.wait(0.6)
+        else
+            break
+        end
+    end
+
+    -- 2. Sell Fish Bucket (ลงเรือก่อน แล้วค่อยถือถังขายปลาในถัง)
+    local curBucket = tonumber(LocalPlayer:GetAttribute("BucketCount")) or 0
+    if State.SellBucket and curBucket > 0 then
+        State.IslandStatus = string.format("ลงเรือ -> ขายปลาในถัง (%d ตัว)...", curBucket)
+        local c, _, hum = getChar()
+        if hum and hum.SeatPart then
+            dismountBoat(boat)
+        end
+        moveCharTo(PierPoints.FishBuyer + Vector3.new(-3, 0, -2))
+        task.wait(0.35)
+        local bucket = findBucketTool()
+        c, _, hum = getChar()
+        if bucket and hum and bucket.Parent ~= c then
+            hum:EquipTool(bucket)
+            task.wait(0.5)
+        end
+        pcall(function() Remotes.get("FishBucket"):InvokeServer("Quote") end)
+        task.wait(1.6)
+        local okB, resB
+        for _ = 1, 3 do
+            okB, resB = pcall(function() return Remotes.get("FishBucket"):InvokeServer("Sell") end)
+            if okB and type(resB) == "table" and resB.ok then
+                soldAnything = true
+                break
+            elseif okB and type(resB) == "table" and resB.key == "TOO_FAST" then
+                task.wait(1.6)
+            else
+                break
+            end
+        end
+        task.wait(0.5)
+    end
+
+    if soldAnything then
+        State.TripsSold += 1
+        State.IslandStatus = "ขายปลา (ลัง + ถัง) เรียบร้อย!"
+    else
+        State.IslandStatus = "ขายไม่สำเร็จ ลองเข้าใกล้ท่ามากขึ้น"
+    end
+    return true
+end
+
+--// Reel Minigame Autopilot (reads live ReelSim state + anticipates fishTarget on burst!)
+ReelSim.step = function(sim, held)
+    local res = origStep(sim, held)
+    if not cleanedUp and (State.AutoFish or State.AutoIsland) and type(sim) == "table" and Minigame.isRunning() then
+        local p = sim.p
+        local fish = (p and p.v2) and sim.shown or sim.fishPos
+        local zSize = (p and p.v2) and sim.zs or (p and p.zoneSize or 0.2)
+        if type(fish) == "number" and type(sim.zonePos) == "number" then
+            -- Anticipate where the fish is darting (especially during "burst" mood)
+            local targetFish = fish
+            if type(sim.fishTarget) == "number" then
+                local leadMult = (sim.mood == "burst") and 0.65 or 0.25
+                local lead = math.clamp(sim.fishTarget - fish, -0.18, 0.18) * leadMult
+                targetFish = math.clamp(fish + lead, 0.02, 0.98)
+            end
+            local predictedCenter = sim.zonePos + zSize * 0.5 + (tonumber(sim.zoneVel) or 0) * 0.11
+            if predictedCenter + 0.002 < targetFish then
+                pcall(Minigame.hold, true)
+            elseif targetFish < predictedCenter - 0.002 then
+                pcall(Minigame.hold, false)
+            end
+        end
+    end
+    return res
+end
+
+Minigame.run = function(params, gui, cb)
+    if (State.AutoFish or State.AutoIsland) and type(params) == "table" then
+        -- Kickstart waitFirst so the minigame begins immediately
+        task.delay(0.05, function()
+            if not cleanedUp and Minigame.isRunning() then
+                pcall(Minigame.hold, true)
+            end
+        end)
+    end
+    return origRun(params, gui, cb)
+end
+
+--// Discard low-value fish already stored in FishBucket (ถัง) and BoatCrate (ลังบนเรือ)
+local lastPurgeTime = 0
+local function purgeLowValueStorage(force)
+    if cleanedUp then return 0 end
+    if not force and (not State.ReleaseLowValue or os.clock() - lastPurgeTime < 2.2) then return 0 end
+    lastPurgeTime = os.clock()
+    local totalDiscarded = 0
+
+    -- 1. Purge FishBucket (ถังปลา)
+    local okF, rF = pcall(function() return Remotes.get("FishBucket"):InvokeServer("List") end)
+    if okF and type(rF) == "table" and rF.ok and type(rF.data) == "table" and type(rF.data.items) == "table" then
+        local bIds = {}
+        for _, item in ipairs(rF.data.items) do
+            if type(item) == "table" and item.id and (tonumber(item.price) or 0) < State.MinFishPrice then
+                table.insert(bIds, item.id)
+            end
+        end
+        if #bIds > 0 then
+            task.wait(0.45)
+            local okD, rD = pcall(function() return Remotes.get("FishBucket"):InvokeServer("Discard", bIds) end)
+            if okD and type(rD) == "table" and rD.ok then
+                totalDiscarded += #bIds
+                State.ReleasedLow += #bIds
+            end
+        end
+    end
+
+    -- 2. Purge BoatCrate (ลังบนเรือ via StoreView)
+    local okS, rS = pcall(function() return Remotes.get("StoreView"):InvokeServer("Boat") end)
+    if okS and type(rS) == "table" and rS.ok and type(rS.data) == "table" and type(rS.data.crates) == "table" then
+        local cIds = {}
+        for _, crate in ipairs(rS.data.crates) do
+            local list = (type(crate) == "table" and (crate.items or crate.fish or crate)) or {}
+            for _, item in ipairs(list) do
+                if type(item) == "table" and item.id and (tonumber(item.price) or 0) < State.MinFishPrice then
+                    table.insert(cIds, item.id)
+                end
+            end
+        end
+        if #cIds > 0 then
+            task.wait(0.45)
+            local okCD, rCD = pcall(function() return Remotes.get("StoreView"):InvokeServer("BoatDiscard", cIds) end)
+            if okCD and type(rCD) == "table" and rCD.ok then
+                totalDiscarded += #cIds
+                State.ReleasedLow += #cIds
+            end
+        end
+    end
+
+    if totalDiscarded > 0 then
+        State.LastFishInfo = string.format("ทิ้งปลาราคาต่ำ < %d ฿ แล้ว %d ตัว", State.MinFishPrice, totalDiscarded)
+    end
+    return totalDiscarded
+end
+
+--// Fishing Event Tracking + Illegal/Low-Value Fish Handling + Boat Crate Storing
+local FishingEvent = Remotes.get("FishingEvent")
+local lastBite, lastResult = nil, nil
+local biteSignal = 0
+
+trackConn(FishingEvent.OnClientEvent:Connect(function(kind, data)
+    data = data or {}
+    if kind == "Bite" then
+        lastBite = { castId = data.castId, window = data.window or 1.2, t = os.clock() }
+        biteSignal += 1
+    elseif kind == "Caught" and data.fish then
+        lastResult = { kind = "Caught", fish = data.fish, t = os.clock() }
+        State.Caught += 1
+        table.insert(State.CatchTimes, os.clock())
+
+        local fish = data.fish
+        local sp = FishCfg.Species and FishCfg.Species[fish.species]
+        local price = 0
+        pcall(function()
+            local fCopy = table.clone(fish)
+            if not fCopy.mutation then fCopy.mutation = "Normal" end
+            if not fCopy.weightKg and fCopy.weight then fCopy.weightKg = fCopy.weight end
+            price = FishMath.catchPrice(fCopy) or 0
+        end)
+        local fishName = tostring(fish.species or "?")
+        State.LastFishInfo = string.format("%s (~%d ฿)", fishName, math.floor(price + 0.5))
+
+        task.spawn(function()
+            task.wait(0.45)
+            if cleanedUp then return end
+
+            -- 1. Illegal fish release
+            if sp and sp.illegal and State.AutoRelease then
+                local ok, res = pcall(function() return Remotes.get("IllegalChoice"):InvokeServer(fish.id, "Release") end)
+                if ok and type(res) == "table" and res.ok then
+                    State.Released += 1
+                    State.LastFishInfo = fishName .. " (ต้องห้าม -> ปล่อย)"
+                end
+                return
+            end
+
+            -- 2. Low-value fish release (wait past CATCH_SHOW = 1s, query Info, retry Release, never store in crate/bucket)
+            if State.ReleaseLowValue and price < State.MinFishPrice then
+                State.LastFishInfo = string.format("%s (~%d ฿ -> กำลังปล่อย)", fishName, math.floor(price + 0.5))
+                task.wait(0.85) -- total ~1.3s > CATCH_SHOW (1s)
+                local released = false
+                for _ = 1, 4 do
+                    if cleanedUp then return end
+                    local relId = fish.id
+                    local okI, resI = pcall(function() return Remotes.get("ReleaseHeldFish"):InvokeServer("Info") end)
+                    if okI and type(resI) == "table" and resI.ok and type(resI.data) == "table" and resI.data.id then
+                        relId = resI.data.id
+                    end
+                    local okR, resR = pcall(function() return Remotes.get("ReleaseHeldFish"):InvokeServer("Release", relId) end)
+                    if okR and type(resR) == "table" and resR.ok then
+                        released = true
+                        break
+                    end
+                    task.wait(0.8)
+                end
+                if released then
+                    State.ReleasedLow += 1
+                    State.LastFishInfo = string.format("%s (~%d ฿ -> ปล่อยแล้ว)", fishName, math.floor(price + 0.5))
+                end
+                return
+            end
+
+            -- 3. Store fish into boat crate (or bucket fallback), then discard if below MinFishPrice
+            if State.AutoIsland then
+                local okPut, resPut = pcall(function() return Remotes.get("BoatCrate"):InvokeServer("Put") end)
+                if not (okPut and type(resPut) == "table" and resPut.ok) then
+                    pcall(function() Remotes.get("FishBucket"):InvokeServer("Put") end)
+                end
+            end
+
+            -- 4. Always scan bucket & boat crate to discard any fish cheaper than MinFishPrice
+            if State.ReleaseLowValue then
+                task.wait(0.5)
+                pcall(purgeLowValueStorage, false)
+            end
+        end)
+    elseif kind == "Lost" or kind == "Ended" then
+        lastResult = { kind = kind, t = os.clock() }
+        if kind == "Lost" then State.Lost += 1 end
+    end
+end))
+
+local function hardReset()
+    pcall(function() Remotes.get("CancelCast"):InvokeServer() end)
+    local _, _, hum = getChar()
+    if hum then hum:UnequipTools() end
+    task.wait(0.6)
+end
+
+local function aimCameraAwayFromIsland()
+    local info = Islands[State.SelectedIsland]
+    local _, hrp = getChar()
+    local cam = workspace.CurrentCamera
+    if not (info and hrp and cam) then return end
+    local out = Vector3.new(hrp.Position.X - info.pos.X, 0, hrp.Position.Z - info.pos.Z)
+    if out.Magnitude < 2 then out = Vector3.new(-1, 0, -1) end
+    out = out.Unit
+    local camPos = hrp.Position - out * 14 + Vector3.new(0, 6, 0)
+    cam.CFrame = CFrame.lookAt(camPos, hrp.Position + out * 30)
+end
+
+local function rotateCamera90()
+    local _, hrp = getChar()
+    local cam = workspace.CurrentCamera
+    if not (hrp and cam) then return end
+    local lv = cam.CFrame.LookVector
+    local curDir = Vector3.new(lv.X, 0, lv.Z)
+    if curDir.Magnitude < 0.01 then curDir = Vector3.new(0, 0, -1) else curDir = curDir.Unit end
+    -- Rotate 90 degrees around Y
+    local nextDir = Vector3.new(-curDir.Z, 0, curDir.X)
+    local camPos = hrp.Position - nextDir * 14 + Vector3.new(0, 6, 0)
+    cam.CFrame = CFrame.lookAt(camPos, hrp.Position + nextDir * 30)
+end
+
+local function fishOnce()
+    local rod = equipRod()
+    if not rod then State.Status = "No rod found" task.wait(2) return end
+
+    local why = castBlocked()
+    if why == "CAST_HELD_FISH" then
+        -- Hands are still holding a fish: clear it into crate/bucket (or discard if cheap) so we never stall
+        State.Status = "กำลังเก็บปลาในมือ..."
+        local okPut, resPut = pcall(function() return Remotes.get("BoatCrate"):InvokeServer("Put") end)
+        if not (okPut and type(resPut) == "table" and resPut.ok) then
+            pcall(function() Remotes.get("FishBucket"):InvokeServer("Put") end)
+        end
+        if State.ReleaseLowValue then
+            task.wait(0.4)
+            pcall(purgeLowValueStorage, false)
+        end
+        task.wait(0.4)
+        why = castBlocked()
+    end
+
+    if why then
+        State.Status = "Can't cast: " .. tostring(why)
+        task.wait(1.2)
+        return
+    end
+
+    if State.AutoIsland then
+        aimCameraAwayFromIsland()
+        task.wait(0.1)
+    end
+
+    local castOk = false
+    for attempt = 1, 2 do
+        State.Status = "Casting"
+        lastBite, lastResult = nil, nil
+        local startSignal = biteSignal
+        local linesFolder = workspace:FindFirstChild("FishingLines")
+        local lineAdded = false
+        local addConn
+        if linesFolder then
+            addConn = linesFolder.ChildAdded:Connect(function() lineAdded = true end)
+        end
+
+        rod:Activate()
+        local power = math.clamp(State.CastPower / 100 + (math.random(-5, 5) / 100), 0.2, 1)
+        task.wait(FishingCfg.CHARGE_TIME * power + 0.05)
+        rod:Deactivate()
+
+        -- Wait up to 2.2s for bobber to spawn (accounts for face-turn + flight time + ping)
+        local tCheck = os.clock()
+        while os.clock() - tCheck < 2.2 do
+            if biteSignal > startSignal or lineAdded then castOk = true break end
+            task.wait(0.1)
+        end
+        if addConn then addConn:Disconnect() end
+
+        if castOk then
+            break
+        else
+            State.Status = "โยนเบ็ดไม่ลงน้ำ · ลองใหม่..."
+            pcall(function() Remotes.get("CancelCast"):InvokeServer() end)
+            if State.AutoIsland then
+                -- Only adjust camera in Auto Island mode, never spin camera in normal Auto Fishing
+                rotateCamera90()
+            end
+            task.wait(0.8)
+        end
+    end
+
+    if not castOk then
+        State.Status = "หาน้ำลงเบ็ดไม่เจอ · ลองใหม่"
+        hardReset()
+        return
+    end
+
+    local startSignal = biteSignal
+    State.Status = "Waiting for bite"
+    if not waitUntil(function() return biteSignal > startSignal or lastBite ~= nil end, 40) then
+        State.Status = "No bite - resetting"
+        hardReset()
+        return
+    end
+
+    local hmin, hmax = State.MinHook, math.max(State.MinHook, State.MaxHook)
+    local delay = math.random(hmin, hmax) / 1000
+    local win = (lastBite and lastBite.window or 1.2)
+    delay = math.min(delay, math.max(0.1, win - 0.25))
+    State.Status = "Bite! hooking"
+    task.wait(delay)
+    rod:Activate()
+
+    State.Status = "Reeling"
+    local ok = waitUntil(function() return lastResult ~= nil end, 90)
+    if not ok then
+        State.Status = "Reel timeout - resetting"
+        hardReset()
+        return
+    end
+
+    State.Status = "Settling"
+    waitUntil(function() return castBlocked() == nil end, 20)
+    task.wait(FishingCfg.CAST_COOLDOWN + math.random(15, 45) / 100)
+
+    if State.BreakChance > 0 and math.random(1, 100) <= State.BreakChance then
+        State.Status = "Short break"
+        task.wait(math.random(4, 12))
+    end
+end
+
+--// Rubber Tapping Job (งานกรีดยาง)
+local rubberCooldowns = {}
+local rubberDeskPos = Vector3.new(361, 10, 648)
+
+local function walkToPos(targetPos, stopDist, checkCancel, timeout)
+    local _, hrp, hum = getChar()
+    if not (hrp and hum) then return false end
+    if hum.SeatPart then
+        if not ensureUnseated(getMyBoat()) then return false end
+    end
+    local r = stopDist or 5
+    local t0 = os.clock()
+    local maxT = timeout or 25
+    while not cleanedUp and os.clock() - t0 < maxT do
+        if checkCancel and checkCancel() then return false end
+        _, hrp, hum = getChar()
+        if not (hrp and hum) or hum.Health <= 0 then return false end
+        local d = distXZ(hrp.Position, targetPos)
+        if d <= r then
+            hum:MoveTo(hrp.Position)
+            return true
+        end
+        hum:MoveTo(targetPos)
+        task.wait(0.25)
+    end
+    return false
+end
+
+local function startRubberShift()
+    if LocalPlayer:GetAttribute("Job") == RubberJobCfg.JOB_ID then return true end
+    local deskPrompt = workspace:FindFirstChild("RubberJob")
+        and workspace.RubberJob:FindFirstChild("RubberJobPrompt", true)
+    local pos = rubberDeskPos
+    if deskPrompt and deskPrompt.Parent and deskPrompt.Parent:IsA("BasePart") then
+        pos = deskPrompt.Parent.Position
+    end
+    State.RubberStatus = "เดินไปโต๊ะสมัครกรีดยาง..."
+    local arrived = walkToPos(pos, 7, function() return not State.AutoRubber and false end, 25)
+    if not arrived then return false end
+    task.wait(0.3)
+    if deskPrompt then
+        triggerPrompt(deskPrompt)
+        task.wait(0.8)
+    end
+    if LocalPlayer:GetAttribute("Job") ~= RubberJobCfg.JOB_ID then
+        pcall(function() Remotes.get("RubberJob"):InvokeServer("Start") end)
+        task.wait(0.6)
+    end
+    return LocalPlayer:GetAttribute("Job") == RubberJobCfg.JOB_ID
+end
+
+local function findNearestRubberTree()
+    local _, hrp = getChar()
+    if not hrp then return nil, nil end
+    local cupPartName = OrchardCfg.Types and OrchardCfg.Types.Rubber and OrchardCfg.Types.Rubber.cup and OrchardCfg.Types.Rubber.cup.part
+    local restSec = (RubberJobCfg.TAP and RubberJobCfg.TAP.rest) or 300
+    local now = os.clock()
+    local bestTree, bestPos, bestDist = nil, nil, math.huge
+
+    for _, tree in ipairs(CollectionService:GetTagged(OrchardCfg.TAG)) do
+        if tree:IsA("Model") and tree:GetAttribute("TreeType") == "Rubber" then
+            local fruitCount = tonumber(tree:GetAttribute("FruitCount")) or 0
+            local busyBy = tree:GetAttribute("JobTapBy")
+            local lastT = rubberCooldowns[tree]
+            local ready = (fruitCount <= 0) and (busyBy == nil) and (not lastT or (now - lastT >= restSec))
+            if ready then
+                local cup = cupPartName and tree:FindFirstChild(cupPartName, true)
+                local p = (cup and cup:IsA("BasePart") and cup.Position) or tree:GetPivot().Position
+                local d = distXZ(hrp.Position, p)
+                if d < bestDist then
+                    bestDist = d
+                    bestTree = tree
+                    bestPos = p
+                end
+            end
+        end
+    end
+    return bestTree, bestPos
+end
+
+local function buildRubberTrace(durationSec)
+    local steps = (RubberJobCfg.TRACE and RubberJobCfg.TRACE.STEPS) or 20
+    local trace = {}
+    local totalMs = math.floor(durationSec * 1000)
+    local curMs = 0
+    for i = 1, steps do
+        local stepMs = math.floor((totalMs / steps) + math.random(-18, 22))
+        curMs = math.max(curMs + 25, curMs + stepMs)
+        local off = math.random(-5, 5)
+        table.insert(trace, curMs)
+        table.insert(trace, off)
+    end
+    return trace
+end
+
+local function tapRubberTree(tree, pos)
+    State.RubberStatus = "เดินไปต้นยาง..."
+    local arrived = walkToPos(pos, 5.2, function() return not State.AutoRubber end, 22)
+    if not arrived or not State.AutoRubber then return false end
+
+    local _, hrp, hum = getChar()
+    if hrp and hum then
+        hum:MoveTo(hrp.Position)
+    end
+    task.wait(0.2)
+
+    local rj = Remotes.get("RubberJob")
+    if not rj then return false end
+
+    State.RubberStatus = "เริ่มกรีดยาง..."
+    local okStart, resStart = pcall(function() return rj:InvokeServer("TapStart", tree) end)
+    if not (okStart and type(resStart) == "table" and resStart.ok) then
+        local key = type(resStart) == "table" and tostring(resStart.key) or ""
+        if key:find("REST") or key:find("BUSY") or key:find("ALREADY") then
+            rubberCooldowns[tree] = os.clock()
+        end
+        State.RubberStatus = "กรีดไม่ได้: " .. (key ~= "" and key or "ลองต้นถัดไป")
+        task.wait(0.6)
+        return false
+    end
+
+    local dur = 1.9 + math.random(0, 60) / 100
+    State.RubberStatus = string.format("กำลังกรีดยาง (%.1f วิ)...", dur)
+    local t0 = os.clock()
+    while os.clock() - t0 < dur do
+        if cleanedUp or not State.AutoRubber then
+            pcall(function() Remotes.get("RubberJobEvent"):FireServer("TapCancel") end)
+            return false
+        end
+        task.wait(0.1)
+    end
+
+    local trace = buildRubberTrace(dur)
+    local okFin, resFin = pcall(function() return rj:InvokeServer("TapFinish", "A", trace) end)
+    if okFin and type(resFin) == "table" and resFin.ok then
+        rubberCooldowns[tree] = os.clock()
+        State.RubberTapped += 1
+        State.RubberStatus = string.format("กรีดสำเร็จ! (รวม %d ต้น)", State.RubberTapped)
+        return true
+    else
+        local key = type(resFin) == "table" and tostring(resFin.key) or "failed"
+        State.RubberStatus = "จบกรีดไม่สำเร็จ: " .. key
+        rubberCooldowns[tree] = os.clock()
+        return false
+    end
+end
+
+trackThread(function()
+    while not cleanedUp do
+        if State.AutoRubber then
+            if LocalPlayer:GetAttribute("Job") ~= RubberJobCfg.JOB_ID then
+                if State.AutoStartRubberShift then
+                    pcall(startRubberShift)
+                    task.wait(1)
+                else
+                    State.RubberStatus = "ยังไม่ได้สมัครงานกรีดยาง"
+                    task.wait(1.5)
+                end
+            else
+                local tree, pos = findNearestRubberTree()
+                if tree and pos then
+                    pcall(tapRubberTree, tree, pos)
+                    task.wait(math.max(0.3, State.RubberDelay))
+                else
+                    State.RubberStatus = "รอต้นยางพร้อมกรีด..."
+                    task.wait(2)
+                end
+            end
+        else
+            State.RubberStatus = "Idle"
+            task.wait(0.4)
+        end
+    end
+end)
+
+--// Main Loop (handles both Standard Auto Fishing and Island Fishing)
+trackThread(function()
+    while not cleanedUp do
+        if State.AutoIsland then
+            if perHour() >= State.MaxPerHour then
+                State.Status = "Hourly limit reached"
+                State.IslandStatus = "รอครบชั่วโมง"
+                task.wait(5)
+            else
+                local boat = getMyBoat()
+                local info = Islands[State.SelectedIsland]
+                if not (boat and info) then
+                    State.IslandStatus = "ไม่พบเรือ (ต้องมีเรือจอดที่ท่า)"
+                    task.wait(2)
+                else
+                    local fuel = getBoatFuel(boat)
+                    local crate, crateCap = getBoatCrate(boat)
+                    local bCount = tonumber(LocalPlayer:GetAttribute("BucketCount")) or 0
+                    local bCap = tonumber(LocalPlayer:GetAttribute("BucketCap")) or 6
+                    local storageFull = (crate >= crateCap) and ((not State.SellBucket) or (bCount >= bCap))
+                    local cancelFn = function() return not State.AutoIsland end
+
+                    if State.SellAtPier and (storageFull or isCarryingBoatCrate()) then
+                        for _ = 1, 3 do
+                            pcall(sellAtPierBuyer, cancelFn)
+                            if not hasFishToSell(boat) or cancelFn() then break end
+                            task.wait(1.0)
+                        end
+                        -- Only refuel AFTER all fish (boat crate + carried crate + bucket) are completely sold
+                        if not cancelFn() and not hasFishToSell(boat) and State.AutoRefuel and getBoatFuel(boat) < State.RefuelBelow + 3 then
+                            pcall(refuelBoatAtPier, cancelFn)
+                        end
+                    elseif State.AutoRefuel and fuel < State.RefuelBelow then
+                        -- Strictly finish selling ALL fish (boat crate + carried crate + bucket) before ever warping to refuel
+                        if State.SellAtPier then
+                            for _ = 1, 3 do
+                                if not hasFishToSell(boat) then break end
+                                pcall(sellAtPierBuyer, cancelFn)
+                                if cancelFn() then break end
+                                task.wait(1.0)
+                            end
+                        end
+                        if not cancelFn() and (not State.SellAtPier or not hasFishToSell(boat)) then
+                            pcall(refuelBoatAtPier, cancelFn)
+                        end
+                    else
+                        local d = distXZ(boat.PrimaryPart.Position, info.pos)
+                        if d > info.arriveR + 30 then
+                            local arrived = driveBoatTo(info.pos, info.arriveR, "ไป " .. State.SelectedIsland:match("^[^%(]+"), function() return not State.AutoIsland end, info.route)
+                            if arrived then
+                                dismountBoat(boat)
+                                State.IslandStatus = "ถึงเกาะแล้ว · กำลังตกปลา"
+                            end
+                        else
+                            local _, _, hum = getChar()
+                            if hum and hum.SeatPart then dismountBoat(boat) end
+                            if State.ReleaseLowValue then pcall(purgeLowValueStorage, false) end
+                            State.IslandStatus = string.format("ตกปลาที่เกาะ (ลัง %d/%d · น้ำมัน %.1fL)", crate, crateCap, fuel)
+                            local ok, err = pcall(fishOnce)
+                            if not ok then State.Status = "Error: " .. tostring(err) task.wait(2) end
+                        end
+                    end
+                end
+            end
+        elseif State.AutoFish then
+            State.IslandStatus = "Idle"
+            if perHour() >= State.MaxPerHour then
+                State.Status = "Hourly limit reached - waiting"
+                task.wait(5)
+            else
+                local ok, err = pcall(fishOnce)
+                if not ok then State.Status = "Error: " .. tostring(err) task.wait(2) end
+            end
+        else
+            State.Status = "Idle"
+            State.IslandStatus = "Idle"
+            task.wait(0.3)
+        end
+    end
+end)
+
+trackConn(LocalPlayer.Idled:Connect(function()
+    if cleanedUp or not State.AntiAFK then return end
+    pcall(function() VirtualUser:CaptureController() VirtualUser:ClickButton2(Vector2.new()) end)
+end))
+
+--// Support S UI
+Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/shoppp-eng/keyT/refs/heads/main/raw"))()
+Library:SetDefaultTheme("Nebula")
+
+local Window = Library:CreateWindow({
+    Name = "Support S",
+    Icon = "rbxassetid://100350749665453",
+    LoadingTitle = "Support S",
+    LoadingSubtitle = "ชาวใต้แท้ v2.0",
+    ToggleUIKeybind = "RightControl",
+    ConfigurationSaving = { Enabled = true, FolderName = "Support S", FileName = "SouthFishConfig" },
+    ToggleButton = { Platform = "Mobile" },
+    Home = {
+        Title = "Support S  ||  ชาวใต้แท้",
+        Tier = "Fishing + Island",
+        Discord = "https://discord.gg/Hhq5BVkSQ",
+        Website = "https://discord.gg/Hhq5BVkSQ",
+        Features = false,
+        Stats = { "Players", "Session", "FPS", "Ping" },
+    },
+})
+
+-- Tab 1: Auto Fishing
+local FishTab = Window:CreateTab({ Name = "ตกปลา", Icon = "rbxassetid://10723415903" })
+local FishBox = FishTab:AddLeftGroupbox({ Name = "ตกปลาอัตโนมัติ", Icon = "rbxassetid://10709769841" })
+local InfoBox = FishTab:AddRightGroupbox({ Name = "สถานะ", Icon = "rbxassetid://10723375250" })
+
+FishBox:CreateToggle({ Name = "ตกปลาอัตโนมัติ (Auto Fishing)", CurrentValue = false, Flag = "AutoFish", Callback = function(v) State.AutoFish = v end })
+FishBox:CreateToggle({ Name = "ปล่อยปลาต้องห้ามอัตโนมัติ (Auto-release illegal)", CurrentValue = true, Flag = "AutoRelease", Callback = function(v) State.AutoRelease = v end })
+FishBox:CreateSlider({ Name = "เวลาวัดคันต่ำสุด (ms)", Range = { 100, 1000 }, Increment = 10, Suffix = " ms", CurrentValue = 200, Flag = "MinHook", Callback = function(v) State.MinHook = v end })
+FishBox:CreateSlider({ Name = "เวลาวัดคันสูงสุด (ms)", Range = { 100, 1000 }, Increment = 10, Suffix = " ms", CurrentValue = 700, Flag = "MaxHook", Callback = function(v) State.MaxHook = v end })
+FishBox:CreateSlider({ Name = "จำนวนปลาสูงสุดต่อชั่วโมง (เตือนที่ 450)", Range = { 30, 450 }, Increment = 10, Suffix = "", CurrentValue = 420, Flag = "MaxPerHour", Callback = function(v) State.MaxPerHour = v end })
+FishBox:CreateSlider({ Name = "โอกาสหยุดพักสั้นหลังจับปลา (%)", Range = { 0, 100 }, Increment = 5, Suffix = "%", CurrentValue = 0, Flag = "BreakChance", Callback = function(v) State.BreakChance = v end })
+FishBox:CreateSlider({ Name = "แรงเหวี่ยงเบ็ด (%)", Range = { 30, 100 }, Increment = 5, Suffix = "%", CurrentValue = 85, Flag = "CastPower", Callback = function(v) State.CastPower = v end })
+
+local lblStatus = InfoBox:CreateLabel("Status: Idle")
+local lblCaught = InfoBox:CreateLabel("Caught: 0  |  Lost: 0")
+local lblHour = InfoBox:CreateLabel("This hour: 0 / 420")
+local lblRelease = InfoBox:CreateLabel("Released illegal: 0  |  Low: 0")
+local lblLastFish = InfoBox:CreateLabel("Last fish: -")
+
+-- Tab 2: Island Fishing (ตกปลาที่เกาะ)
+local IslandTab = Window:CreateTab({ Name = "ตกปลาที่เกาะ", Icon = "rbxassetid://10734886202" })
+local IslandBox = IslandTab:AddLeftGroupbox({ Name = "ตกปลาที่เกาะ", Icon = "rbxassetid://10734886202" })
+local BoatBox = IslandTab:AddRightGroupbox({ Name = "เรือ & สถานะเกาะ", Icon = "rbxassetid://10723375250" })
+
+IslandBox:CreateDropdown({
+    Name = "เลือกเกาะ (ต้องมีเรือจอดที่ท่าเรือ)",
+    Options = IslandList,
+    CurrentOption = { IslandList[1] },
+    MultipleOptions = false,
+    AllowNone = false,
+    Flag = "SelectedIsland",
+    Callback = function(opt)
+        State.SelectedIsland = type(opt) == "table" and opt[1] or opt
+    end,
+})
+
+IslandBox:CreateToggle({ Name = "ตกปลาที่เกาะอัตโนมัติ (Auto Island Fishing)", CurrentValue = false, Flag = "AutoIsland", Callback = function(v) State.AutoIsland = v end })
+IslandBox:CreateToggle({ Name = "ขายที่ท่าข้างร้านรับซื้อ (ไม่ต้องกลับแพ)", CurrentValue = true, Flag = "SellAtPier", Callback = function(v) State.SellAtPier = v end })
+IslandBox:CreateToggle({ Name = "ขายปลาในถังด้วย (Sell Fish Bucket)", CurrentValue = true, Flag = "SellBucket", Callback = function(v) State.SellBucket = v end })
+IslandBox:CreateToggle({ Name = "เติมน้ำมันเรืออัตโนมัติ (Auto refuel boat)", CurrentValue = true, Flag = "AutoRefuel", Callback = function(v) State.AutoRefuel = v end })
+IslandBox:CreateToggle({ Name = "วาร์ปข้ามสิ่งกีดขวางเมื่อเรือติด (Unstuck Hop)", CurrentValue = true, Flag = "UnstuckHop", Callback = function(v) State.UnstuckHop = v end })
+IslandBox:CreateSlider({ Name = "เติมน้ำมันเมื่อต่ำกว่า (ลิตร)", Range = { 2, 18 }, Increment = 1, Suffix = " L", CurrentValue = 8, Flag = "RefuelBelow", Callback = function(v) State.RefuelBelow = v end })
+IslandBox:CreateToggle({ Name = "คัดปลามูลค่าต่ำปล่อยลงทะเล", CurrentValue = false, Flag = "ReleaseLowValue", Callback = function(v) State.ReleaseLowValue = v end })
+IslandBox:CreateSlider({ Name = "ปล่อยปลาที่มีราคาต่ำกว่า (บาท)", Range = { 0, 1000 }, Increment = 10, Suffix = " ฿", CurrentValue = 150, Flag = "MinFishPrice", Callback = function(v) State.MinFishPrice = v end })
+
+local lblIslandStatus = BoatBox:CreateLabel("สถานะเกาะ: Idle")
+local lblBoatFuel = BoatBox:CreateLabel("น้ำมันเรือ: -")
+local lblBoatCrate = BoatBox:CreateLabel("ลังปลาบนเรือ: -  |  ขายแล้ว: 0 รอบ")
+
+BoatBox:CreateButton({
+    Name = "กดทิ้งปลาราคาต่ำกว่าที่ตั้งเดี๋ยวนี้ (ลัง+ถัง)",
+    Callback = function()
+        task.spawn(function()
+            local n = purgeLowValueStorage(true)
+            notify("คัดปลาทิ้ง", n > 0 and string.format("ทิ้งปลาราคาต่ำกว่า %d ฿ แล้ว %d ตัว", State.MinFishPrice, n) or "ไม่พบปลาราคาต่ำกว่าที่ตั้ง", 3)
+        end)
+    end,
+})
+
+BoatBox:CreateButton({
+    Name = "ตั้งจุดที่อยู่ตอนนี้เป็นจุดจอดเรือ (ขาย+เติมน้ำมัน)",
+    Callback = function()
+        local b = getMyBoat()
+        local _, hrp = getChar()
+        local p = (b and b.PrimaryPart and b.PrimaryPart.Position) or (hrp and hrp.Position)
+        if p then
+            local dock = Vector3.new(p.X, 0, p.Z)
+            PierPoints.FishMoor = dock
+            PierPoints.PumpMoor = dock
+            PierPoints.FishApproach = Vector3.new(p.X, 0, p.Z - 70)
+            PierPoints.PumpApproach = Vector3.new(p.X, 0, p.Z - 70)
+            notify("Dock Point", string.format("ตั้งจุดจอดเรือใหม่ที่ %.0f, %.0f", p.X, p.Z), 3)
+        end
+    end,
+})
+
+BoatBox:CreateButton({
+    Name = "ขับเรือไปเกาะที่เลือกเดี๋ยวนี้",
+    Callback = function()
+        local tid = nextBoatTask()
+        task.spawn(function()
+            local info = Islands[State.SelectedIsland]
+            if info then
+                notify("Boat Autopilot", "กำลังขับเรือไป " .. State.SelectedIsland:match("^[^%(]+"), 3)
+                local ok = driveBoatTo(info.pos, info.arriveR, "ไปเกาะ", function() return activeBoatTask ~= tid end, info.route)
+                if ok then
+                    dismountBoat(getMyBoat())
+                    notify("Boat Autopilot", "ถึงเกาะแล้ว!", 3)
+                end
+            end
+        end)
+    end,
+})
+
+BoatBox:CreateButton({
+    Name = "กลับท่าขายปลา (ลัง+ถัง) + เติมน้ำมัน + กลับเกาะ",
+    Callback = function()
+        local tid = nextBoatTask()
+        local cancel = function() return activeBoatTask ~= tid end
+        task.spawn(function()
+            -- Step 1: Dock & Sell ALL fish (boat crate + carried crate + bucket) completely first
+            for _ = 1, 3 do
+                pcall(sellAtPierBuyer, cancel)
+                if cancel() or not hasFishToSell(getMyBoat()) then break end
+                task.wait(1.0)
+            end
+            if cancel() or hasFishToSell(getMyBoat()) then return end
+
+            -- Step 2: Warp to pump and refuel the boat to full
+            task.wait(0.5)
+            pcall(refuelBoatAtPier, cancel)
+            if cancel() then return end
+
+            -- Step 3: Only drive back to selected island if Auto Island Fishing toggle is ON
+            if State.AutoIsland and not cancel() then
+                local info = Islands[State.SelectedIsland]
+                if info then
+                    notify("Pier Service", "ขายปลา + เติมน้ำมันเสร็จแล้ว! กำลังขับกลับเกาะ...", 3)
+                    local ok = driveBoatTo(info.pos, info.arriveR, "กลับ " .. State.SelectedIsland:match("^[^%(]+"), cancel, info.route)
+                    if ok and not cancel() then
+                        dismountBoat(getMyBoat())
+                        notify("Boat Autopilot", "ถึงเกาะแล้ว พร้อมตกปลาต่อ!", 3)
+                    end
+                end
+            elseif not cancel() then
+                notify("Pier Service", "ขายปลา + เติมน้ำมันเสร็จแล้ว (จอดรอที่ท่า)", 3)
+            end
+        end)
+    end,
+})
+
+BoatBox:CreateButton({
+    Name = "ขับเรือกลับท่าขายปลา (ลัง+ถัง) เดี๋ยวนี้",
+    Callback = function()
+        local tid = nextBoatTask()
+        task.spawn(function()
+            pcall(sellAtPierBuyer, function() return activeBoatTask ~= tid end)
+        end)
+    end,
+})
+
+BoatBox:CreateButton({
+    Name = "ขับเรือไปเติมน้ำมันเดี๋ยวนี้",
+    Callback = function()
+        local tid = nextBoatTask()
+        task.spawn(function()
+            pcall(refuelBoatAtPier, function() return activeBoatTask ~= tid end)
+        end)
+    end,
+})
+
+trackThread(function()
+    while not cleanedUp do
+        pcall(function()
+            if lblStatus.Set then
+                lblStatus:Set("Status: " .. State.Status)
+                lblCaught:Set(string.format("Caught: %d  |  Lost: %d", State.Caught, State.Lost))
+                lblHour:Set(string.format("This hour: %d / %d", perHour(), State.MaxPerHour))
+                lblRelease:Set(string.format("Released illegal: %d  |  Low: %d", State.Released, State.ReleasedLow))
+                lblLastFish:Set("Last fish: " .. State.LastFishInfo)
+
+                local b = getMyBoat()
+                local fuel, fCap = getBoatFuel(b)
+                local cr, crCap = getBoatCrate(b)
+                local bCnt = tonumber(LocalPlayer:GetAttribute("BucketCount")) or 0
+                local bCap = tonumber(LocalPlayer:GetAttribute("BucketCap")) or 6
+                lblIslandStatus:Set("สถานะเกาะ: " .. State.IslandStatus)
+                lblBoatFuel:Set(b and string.format("น้ำมันเรือ: %.1f / %.0f L", fuel, fCap) or "น้ำมันเรือ: ไม่พบเรือ")
+                lblBoatCrate:Set(string.format("ลัง: %d/%d | ถัง: %d/%d | ขาย: %d รอบ", cr, crCap, bCnt, bCap, State.TripsSold))
+
+                local inShift = (LocalPlayer:GetAttribute("Job") == RubberJobCfg.JOB_ID)
+                lblRubberStatus:Set("สถานะ: " .. State.RubberStatus)
+                lblRubberShift:Set("กะงาน: " .. (inShift and "กำลังทำงานกรีดยาง" or "ยังไม่ได้สมัคร"))
+                lblRubberCount:Set(string.format("กรีดแล้ว: %d ต้น", State.RubberTapped))
+            end
+        end)
+        task.wait(0.6)
+    end
+end)
+
+-- Tab 3: Jobs (ทำงาน)
+local JobTab = Window:CreateTab({ Name = "ทำงาน", Icon = "rbxassetid://10709769841" })
+local RubberBox = JobTab:AddLeftGroupbox({ Name = "งานกรีดยาง (Rubber Job)", Icon = "rbxassetid://10709769841" })
+local RubberInfoBox = JobTab:AddRightGroupbox({ Name = "สถานะงานกรีดยาง", Icon = "rbxassetid://10723375250" })
+
+RubberBox:CreateToggle({
+    Name = "ออโต้กรีดยาง (Auto Rubber Job)",
+    CurrentValue = false,
+    Flag = "AutoRubber",
+    Callback = function(v)
+        State.AutoRubber = v
+        if v then
+            State.AutoFish = false
+            State.AutoIsland = false
+        end
+    end,
+})
+RubberBox:CreateToggle({ Name = "สมัครงานกรีดยางอัตโนมัติ (Auto Start Shift)", CurrentValue = true, Flag = "AutoStartRubberShift", Callback = function(v) State.AutoStartRubberShift = v end })
+RubberBox:CreateSlider({ Name = "เวลาพักระหว่างต้น (วินาที)", Range = { 0.3, 3.0 }, Increment = 0.1, Suffix = " วิ", CurrentValue = 1.0, Flag = "RubberDelay", Callback = function(v) State.RubberDelay = v end })
+
+RubberBox:CreateButton({
+    Name = "สมัคร / เริ่มกะกรีดยางเดี๋ยวนี้",
+    Callback = function()
+        task.spawn(function()
+            local ok = startRubberShift()
+            notify("งานกรีดยาง", ok and "เริ่มกะกรีดยางแล้ว!" or "กรุณาอยู่ใกล้โต๊ะสมัครกรีดยางแล้วลองใหม่", 3)
+        end)
+    end,
+})
+
+RubberBox:CreateButton({
+    Name = "เลิกงานกรีดยาง (Quit Shift)",
+    Callback = function()
+        State.AutoRubber = false
+        pcall(function() Remotes.get("RubberJob"):InvokeServer("Quit") end)
+        notify("งานกรีดยาง", "ส่งคำสั่งเลิกงานกรีดยางแล้ว", 2.5)
+    end,
+})
+
+local lblRubberStatus = RubberInfoBox:CreateLabel("สถานะ: Idle")
+local lblRubberShift = RubberInfoBox:CreateLabel("กะงาน: ยังไม่ได้สมัคร")
+local lblRubberCount = RubberInfoBox:CreateLabel("กรีดแล้ว: 0 ต้น")
+
+-- Tab 4: Settings
+local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "rbxassetid://10734950309" })
+SettingsTab:CreateConfigManager({ Name = "Configs", Side = "Left" })
+SettingsTab:CreateThemeManager({ Name = "Themes", Side = "Right" })
+local SysBox = SettingsTab:AddRightGroupbox({ Name = "System", Icon = "rbxassetid://10734923549" })
+SysBox:CreateToggle({ Name = "Anti-AFK", CurrentValue = true, Flag = "AntiAFK", Callback = function(v) State.AntiAFK = v end })
+SysBox:CreateButton({
+    Name = "Unload Support S",
+    Callback = function() if type(genv._SupportS_Fish_Cleanup) == "function" then genv._SupportS_Fish_Cleanup() end end,
+})
+
+genv._SupportS_Fish_Cleanup = function()
+    if cleanedUp then return end
+    cleanedUp = true
+    State.AutoFish = false
+    State.AutoIsland = false
+    State.AutoRubber = false
+    releaseDriveKeys()
+    local b = getMyBoat()
+    local seat = b and b:FindFirstChild("DriverSeat", true)
+    if seat and seat:IsA("VehicleSeat") then seat.Disabled = false end
+    Minigame.run = origRun
+    ReelSim.step = origStep
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for _, t in ipairs(threads) do pcall(task.cancel, t) end
+    if Library and type(Library.Destroy) == "function" then pcall(function() Library:Destroy() end) end
+    genv._SupportS_Fish_Cleanup = nil
+end
+
+notify("Support S || ชาวใต้แท้", "โหลด v2.0 (ตกปลา + ขับเรือไปทุกเกาะ) เรียบร้อย!", 3.5)
