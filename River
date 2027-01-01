@@ -1,0 +1,4025 @@
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+--==================================================
+-- Support S : UI + Auto Fish bot (remote mode) + Walk to target
+-- v3.3 : ตกปลาผ่าน remote ตรง ๆ ไม่คลิกหน้าจอ / ไม่ใช้ VirtualInputManager
+-- เพิ่ม: เมนูเลือกเหยื่อ (Dropdown) + อ่านสัญญาณ Cue จากเกมตอนสู้ปลา + Anti-AFK
+--==================================================
+
+local SCRIPT_NAME = "Support S"
+local SCRIPT_VERSION = "v3.3-lurepick"
+local ROOT_FOLDER = "Support S"
+
+--==================================================
+-- LOAD UI LIBRARY
+--==================================================
+
+local URL = "https://raw.githubusercontent.com/shoppp-eng/keyT/refs/heads/main/raw"
+
+local Success, Result = pcall(function()
+    local Source = game:HttpGet(URL)
+    local Chunk, CompileError = loadstring(Source)
+    if type(Chunk) ~= "function" then
+        error("Library compile failed: " .. tostring(CompileError))
+    end
+    local Lib = Chunk()
+    if type(Lib) ~= "table" then
+        error("Library did not return a table")
+    end
+    return Lib
+end)
+
+if not Success then
+    error("Failed to load UI: " .. tostring(Result))
+end
+
+local Library = Result
+
+--==================================================
+-- SERVICES / HELPERS
+--==================================================
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
+local lp = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.SupportS_Shutdown then pcall(env.SupportS_Shutdown) end
+if type(env._SupportS_RH_Cleanup) == "function" then pcall(env._SupportS_RH_Cleanup) task.wait(0.2) end
+
+--==================================================
+-- ANTI-AFK (กันโดนเตะ idle 20 นาที / Error 278)
+--==================================================
+
+local VirtualUser = game:GetService("VirtualUser")
+local antiAfkOn = true
+local antiAfkConns = {}
+
+antiAfkConns[#antiAfkConns + 1] = lp.Idled:Connect(function()
+    if not antiAfkOn then return end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end)
+
+-- สำรอง: ทุก 5 นาที ส่ง input จำลองอีกครั้ง (กรณี Idled ไม่ทำงานบน executor บางตัว)
+task.spawn(function()
+    while true do
+        task.wait(300)
+        if not antiAfkOn then continue end
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new(0, 0))
+        end)
+    end
+end)
+
+local function notify(content, kind, duration)
+    pcall(function()
+        Library:Notify({
+            Title = SCRIPT_NAME,
+            Content = tostring(content),
+            Type = kind or "Success",
+            Duration = duration or 3,
+        })
+    end)
+end
+
+local function copyText(text)
+    if typeof(setclipboard) == "function" then
+        return pcall(setclipboard, text)
+    end
+    return false
+end
+
+local function tryMethod(box, names, cfg)
+    for _, m in ipairs(names) do
+        if type(box[m]) == "function" then
+            local ok, res = pcall(box[m], box, cfg)
+            if ok then return res end
+        end
+    end
+    return nil
+end
+
+local function setElementValue(el, value)
+    if el == nil then return end
+    pcall(function()
+        for _, m in ipairs({ "Set", "SetValue", "SetState", "UpdateValue" }) do
+            if type(el[m]) == "function" and pcall(el[m], el, value) then return end
+        end
+    end)
+end
+
+local function setBtnText(el, text)
+    if el == nil then return end
+    pcall(function()
+        for _, m in ipairs({ "SetName", "SetText", "SetTitle", "SetLabel", "Set" }) do
+            if type(el[m]) == "function" and pcall(el[m], el, text) then return end
+        end
+        el.Text = text
+    end)
+end
+
+local function makeToggle(box, name, default, flag, cb)
+    local obj = {}
+    local el = tryMethod(box, { "CreateToggle", "AddToggle" }, {
+        Name = name,
+        CurrentValue = default,
+        Default = default,
+        Flag = flag,
+        Callback = function(v) cb(v and true or false) end,
+    })
+    if el then
+        function obj.set(v, silent)
+            setElementValue(el, v and true or false)
+            if not silent then cb(v and true or false) end
+        end
+        return obj
+    end
+
+    local state = default
+    local btn
+    local function label()
+        return (state and "[เปิด] " or "[ปิด] ") .. name
+    end
+    btn = box:CreateButton({
+        Name = label(),
+        Callback = function()
+            state = not state
+            setBtnText(btn, label())
+            cb(state)
+        end,
+    })
+    function obj.set(v, silent)
+        state = v and true or false
+        setBtnText(btn, label())
+        if not silent then cb(state) end
+    end
+    return obj
+end
+
+local function makeCycle(box, title, list, startIndex, cb)
+    local idx = startIndex or 1
+    box:CreateButton({
+        Name = title .. " (กดเพื่อเปลี่ยน)",
+        Callback = function()
+            idx = idx % #list + 1
+            cb(list[idx])
+            notify(title .. ": " .. tostring(list[idx]), "Success", 2)
+        end,
+    })
+end
+
+local function makeSlider(box, name, minV, maxV, step, default, suffix, flag, fallbackList, cb)
+    local ok = pcall(function()
+        box:CreateSlider({
+            Name = name,
+            Range = { minV, maxV },
+            Min = minV,
+            Max = maxV,
+            Increment = step,
+            Suffix = suffix or "",
+            CurrentValue = default,
+            Default = default,
+            Flag = flag,
+            Callback = function(v)
+                if type(v) == "number" then cb(v) end
+            end,
+        })
+    end)
+    if not ok then
+        local start = 1
+        for i, v in ipairs(fallbackList) do
+            if v == default then start = i end
+        end
+        makeCycle(box, name, fallbackList, start, cb)
+    end
+end
+
+--==================================================
+-- DEBUG LOG
+--==================================================
+
+local DEBUG = false
+local MAX_LOG = 700
+local t0 = os.clock()
+local lines = {}
+
+local function log(...)
+    if not DEBUG then return end
+    local packed = table.pack(...)
+    local parts = {}
+    for i = 1, packed.n do parts[i] = tostring(packed[i]) end
+    local s = string.format("[FISHBOT] %6.2f %s", os.clock() - t0, table.concat(parts, " "))
+    lines[#lines + 1] = s
+    if #lines > MAX_LOG then table.remove(lines, 1) end
+end
+
+local lastStatus = "ยืนใกล้ขอบน้ำ แล้วเปิดออโต้ตกปลา"
+local function setStatus(t, popup)
+    lastStatus = tostring(t)
+    if popup then notify(lastStatus, "Success", 2) end
+end
+
+--==================================================
+-- FISHBOT (remote mode: ไม่คลิกหน้าจอเลย)
+--==================================================
+
+local RS = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
+
+local CAST_HOLD = 0.7        -- พลังเหวี่ยง 0-1
+local CAST_DELAY = 1.2
+local CATCH_WAIT = 3.0       -- รอหลังได้ปลา ให้อนิเมชันจบ
+local TWITCH_PERIOD = 1.0
+local STRIKE_DELAY = 0.40
+local TWITCH_ON = true
+local AUTO_TUG = true        -- ออโต้คลิกรัวตอนปลาดึงสู้ผ่านรีโมท (ทำงานแม้ปิดออโต้ตกปลา)
+local TUG_CPS = 35           -- ความเร็วคลิกตอนปลาดึงสู้ (ครั้ง/วินาที — ขับผ่าน Heartbeat เต็มสปีด)
+local TUG_TOUCH_BOOST = true -- ส่งแบบแตะมือถือเพื่อให้ได้ตัวคูณแรงดึง 1.4x
+local AUTO_STEER = true
+local INVERT_STEER = false
+local RESPECT_REELNO = true
+local LINE_GUARD = true
+local MAX_NOREEL = 1.5
+local USE_CUE = true         -- อ่านสัญญาณ LeanL/LeanR/ReelNo จากเกมตอนสู้ปลา
+local LURE_NAME = "popper"   -- เหยื่อที่ใช้ (ใช้เมื่อปิดออโต้เลือกเหยื่อ)
+local AUTO_LURE = true       -- ออโต้เลือกเหยื่อ
+local DROP_NEW = false       -- ถังเต็มแล้วทิ้งปลาใหม่อัตโนมัติ
+local AUTO_CLEAN = false     -- ทิ้งปลาที่ราคาต่ำกว่า MIN_PRICE ออกจากถังอัตโนมัติ
+local MIN_PRICE = 200        -- ราคาขั้นต่ำ (ราคาฐานที่เกมแสดงในถัง ก่อนคูณโบนัส)
+
+local RECALL_ENABLED = true
+local RECALL_AFTER_E = 10
+local RECALL_WAIT = 1.0
+local RECALL_SAFETY = 5.0
+
+-- ===== ระบบตีเหยื่อปลอม (กรอสาย + กระตุกพร้อมกัน เหมือนเล่นเอง) =====
+local LURE_MODE = false
+local LURE_STYLE = "ออโต้ตามเหยื่อ (แนะนำ)"
+local LURE_REEL_SPEED = 0.70
+local LURE_JERK_ON = true
+local LURE_JERK_INTERVAL = 1.0
+local LURE_REEL_TIME = 1.5
+local LURE_PAUSE_TIME = 0.9
+local LURE_ZIGZAG = false
+
+local Remotes = RS:WaitForChild("FishingRemotes", 15)
+local R_Cast = Remotes and Remotes:FindFirstChild("Cast")
+local R_Input = Remotes and Remotes:FindFirstChild("Input")
+local R_State = Remotes and Remotes:FindFirstChild("State")
+local R_Tick = Remotes and Remotes:FindFirstChild("Tick")
+
+local FC
+pcall(function() FC = require(RS:WaitForChild("Shared"):WaitForChild("FishingConfig")) end)
+
+-- ===== ออโต้เลือกเหยื่อ =====
+local lureOrder = { "popper", "frog" }
+pcall(function()
+    if FC and FC.LureOrder and #FC.LureOrder > 0 then
+        lureOrder = {}
+        for _, v in ipairs(FC.LureOrder) do lureOrder[#lureOrder + 1] = v end
+    end
+end)
+local autoLureIdx = 1
+for i, v in ipairs(lureOrder) do if v == LURE_NAME then autoLureIdx = i end end
+
+-- อ่านเหยื่อที่เลือกอยู่ในเกม (เดาจาก attribute ของผู้เล่นที่ชื่อมีคำว่า lure)
+local function gameSelectedLure()
+    local ok, attrs = pcall(function() return lp:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return nil end
+    for k, v in pairs(attrs) do
+        if type(v) == "string" and string.find(string.lower(tostring(k)), "lure", 1, true)
+            and FC and FC.Lures and FC.Lures[v] then
+            return v
+        end
+    end
+    return nil
+end
+
+local function currentLure()
+    if not AUTO_LURE then return LURE_NAME end
+    return gameSelectedLure() or lureOrder[autoLureIdx] or LURE_NAME
+end
+
+local function phase() return tostring(lp:GetAttribute("FishPhase")) end
+local ACTIVE_PHASES = { idle = true, strike = true, fight = true, landing = true }
+local function isWaitPhase(ph)
+    if ACTIVE_PHASES[ph] then return false end
+    return ph == "lure" or ph == "wait"
+end
+
+-- ===== จัดการถังปลา (ทิ้งปลาราคาต่ำ) =====
+local handled = {}
+local function fireIn(...)
+    if R_Input then pcall(R_Input.FireServer, R_Input, ...) end
+end
+
+local function protectedFish(f)
+    if f.fav == true then return true end -- ปลาที่กดดาวไว้ไม่แตะ
+    local id = tostring(f.classId)
+    if FC then
+        if FC.isSecret and FC.isSecret(id) then return true end
+        if FC.boss and FC.boss(id) ~= nil then return true end
+    end
+    return false
+end
+
+local function recent(uid)
+    local t = handled[uid]
+    return t and os.clock() - t < 3
+end
+
+local function handleBucket(data)
+    if typeof(data) ~= "table" or not R_Input then return end
+    if not AUTO_CLEAN and not (DROP_NEW and data.pending) then return end
+
+    task.spawn(function()
+        local pending = data.pending
+        local fishList = typeof(data.fish) == "table" and data.fish or {}
+
+        -- 1) ถังเต็มและมีปลาใหม่รอเลือก
+        if typeof(pending) == "table" and typeof(pending.uid) == "number" then
+            if recent(pending.uid) then return end
+            handled[pending.uid] = os.clock()
+            local pp = tonumber(pending.price) or 0
+
+            if AUTO_CLEAN then
+                if not protectedFish(pending) and pp < MIN_PRICE then
+                    task.wait(0.8)
+                    fireIn("dropNew") -- ปลาใหม่ราคาต่ำ ทิ้งเลย
+                    return
+                end
+                -- ปลาใหม่ราคาดี: สลับกับปลาในถังที่ถูกที่สุด (ถ้าถูกกว่า)
+                local worst, worstPrice
+                for _, f in pairs(fishList) do
+                    local p = tonumber(f.price) or 0
+                    if typeof(f.uid) == "number" and not protectedFish(f) and p < pp
+                        and (not worstPrice or p < worstPrice) then
+                        worst, worstPrice = f, p
+                    end
+                end
+                if worst then
+                    task.wait(0.8)
+                    fireIn("keepNew", worst.uid)
+                    return
+                end
+            end
+
+            if DROP_NEW then
+                task.wait(1)
+                fireIn("dropNew")
+            end
+            return
+        end
+
+        -- 2) ล้างปลาราคาต่ำที่อยู่ในถังอยู่แล้ว
+        if AUTO_CLEAN then
+            for _, f in pairs(fishList) do
+                local p = tonumber(f.price) or 0
+                if typeof(f.uid) == "number" and not protectedFish(f) and p < MIN_PRICE and not recent(f.uid) then
+                    handled[f.uid] = os.clock()
+                    fireIn("release", f.uid)
+                    task.wait(0.6)
+                end
+            end
+        end
+    end)
+end
+
+-- ===== state จากเซิร์ฟเวอร์ =====
+local T = { at = 0 }
+local tugOn = false
+local conns = {}
+if R_Tick then
+    conns[#conns + 1] = R_Tick.OnClientEvent:Connect(function(p)
+        if typeof(p) == "table" then T = p; T.at = os.clock() end
+    end)
+end
+if R_State then
+    conns[#conns + 1] = R_State.OnClientEvent:Connect(function(name, data)
+        if name == "tug" then
+            tugOn = true
+            if AUTO_TUG and R_Input then
+                pcall(R_Input.FireServer, R_Input, "reel", 0)
+                pcall(R_Input.FireServer, R_Input, "steer", 0)
+                pcall(R_Input.FireServer, R_Input, "pull", TUG_TOUCH_BOOST)
+            end
+        elseif name == "tugend" then
+            tugOn = false
+        elseif name == "bucket" then
+            handleBucket(data)
+        end
+    end)
+end
+
+local strikeAt = 0
+conns[#conns + 1] = lp:GetAttributeChangedSignal("FishPhase"):Connect(function()
+    if phase() == "strike" then strikeAt = os.clock() end
+    if phase() ~= "fight" then tugOn = false end
+end)
+local phaseConn = { Disconnect = function() for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end end }
+
+-- ===== ส่งคำสั่ง =====
+local lastReel, lastSteer = -1, -99
+local function sendInput(...)
+    if R_Input then pcall(R_Input.FireServer, R_Input, ...) end
+end
+local function setReelV(v)
+    if v == lastReel then return end
+    lastReel = v
+    sendInput("reel", v)
+end
+local function setSteer(v)
+    if v == lastSteer then return end
+    lastSteer = v
+    sendInput("steer", v)
+end
+local function releaseAll()
+    setReelV(0)
+    setSteer(0)
+end
+local function tapKey(name)
+    if name == "Q" then sendInput("cancel") end
+end
+
+local function isTugPanelVisible()
+    local gui = lp:FindFirstChild("PlayerGui")
+    local ui = gui and gui:FindFirstChild("FishingUI")
+    local bottom = ui and ui:FindFirstChild("Bottom")
+    local tug = bottom and bottom:FindFirstChild("Tug")
+    return tug ~= nil and tug:IsA("GuiObject") and tug.Visible == true
+end
+
+local running = false
+local lastJerkSent = 0
+local scriptAlive = true
+do
+    local tugAccum = 0
+    local tugWasActive = false
+    conns[#conns + 1] = game:GetService("RunService").Heartbeat:Connect(function(dt)
+        if not scriptAlive then return end
+        local tugNow = tugOn or ((os.clock() - (T.at or 0)) < 1 and T.tg == true) or isTugPanelVisible()
+        if AUTO_TUG and R_Input and tugNow then
+            if not tugWasActive then
+                tugWasActive = true
+                tugAccum = 0
+                setReelV(0)
+                setSteer(0)
+                sendInput("pull", TUG_TOUCH_BOOST)
+                return
+            end
+            if lastReel ~= 0 then setReelV(0) end
+            if running and lastSteer ~= 0 then setSteer(0) end
+            local cps = math.clamp(tonumber(TUG_CPS) or 35, 1, 60)
+            local interval = 1 / cps
+            tugAccum = math.min(tugAccum + math.min(dt, 0.1), interval * 3)
+            local sent = 0
+            while tugAccum >= interval and sent < 3 do
+                tugAccum = tugAccum - interval
+                sendInput("pull", TUG_TOUCH_BOOST)
+                sent = sent + 1
+            end
+        else
+            tugWasActive = false
+            tugAccum = 0
+        end
+    end)
+end
+
+-- ===== ลูประบบตีเหยื่อปลอม (กรอสาย + กระตุกพร้อมกัน ทำงานได้ทั้งตอนเปิดและปิดออโต้ตกปลา) =====
+task.spawn(function()
+    local lureActive = false
+    local cycleStart = 0
+    local lastLureJerk = 0
+    local lastZigzag = 0
+    local zigDir = 1
+
+    while scriptAlive do
+        local ph = phase()
+        if LURE_MODE and R_Input and ph == "lure" and not GuiService.MenuIsOpen then
+            local now = os.clock()
+            if not lureActive then
+                lureActive = true
+                cycleStart = now
+                lastLureJerk = now - LURE_JERK_INTERVAL * 0.5
+                lastZigzag = now
+                zigDir = 1
+            end
+
+            local lureKey = currentLure()
+            local lcfg = FC and FC.Lures and FC.Lures[lureKey]
+
+            local reelSpd = math.clamp(LURE_REEL_SPEED, 0.1, 1.0)
+            local doJerk = LURE_JERK_ON
+            local useStopGo = false
+            local reelDur = math.max(0.3, LURE_REEL_TIME)
+            local pauseDur = math.max(0.2, LURE_PAUSE_TIME)
+            local doZigzag = LURE_ZIGZAG
+
+            if LURE_STYLE == "ออโต้ตามเหยื่อ (แนะนำ)" and type(lcfg) == "table" then
+                if type(lcfg.Band) == "table" and lcfg.Band[1] and lcfg.Band[2] then
+                    reelSpd = math.clamp((lcfg.Band[1] + lcfg.Band[2]) * 0.5, 0.1, 1.0)
+                elseif type(lcfg.FastReel) == "number" then
+                    reelSpd = math.clamp(lcfg.FastReel, 0.1, 1.0)
+                elseif lcfg.Bite == "jerk" then
+                    reelSpd = math.clamp(math.min(LURE_REEL_SPEED, 0.45), 0.1, 1.0)
+                end
+
+                if type(lcfg.Pause) == "table" and lcfg.Pause[1] and lcfg.Pause[2] then
+                    useStopGo = true
+                    pauseDur = math.clamp((lcfg.Pause[1] + lcfg.Pause[2]) * 0.5, 0.4, 2.5)
+                end
+
+                if lcfg.ZigzagMult and lcfg.ZigzagMult > 1 then
+                    doZigzag = true
+                end
+            elseif LURE_STYLE == "กรอหยุดสลับกระตุก (Stop & Go)" then
+                useStopGo = true
+            elseif LURE_STYLE == "กรอสายอย่างเดียว" then
+                doJerk = false
+            end
+
+            local isPaused = false
+            if useStopGo then
+                local totalCycle = reelDur + pauseDur
+                local elapsed = (now - cycleStart) % totalCycle
+                isPaused = elapsed >= reelDur
+            end
+
+            if isPaused then
+                setReelV(0)
+                setSteer(0)
+                setStatus("🎣 ตีเหยื่อปลอม: หยุดพักเหยื่อ (" .. tostring(lureKey) .. ")")
+            else
+                setReelV(reelSpd)
+                if doZigzag then
+                    if now - lastZigzag >= 0.45 then
+                        lastZigzag = now
+                        zigDir = -zigDir
+                    end
+                    setSteer(zigDir)
+                else
+                    setSteer(0)
+                end
+
+                if doJerk and now - lastLureJerk >= math.max(0.5, LURE_JERK_INTERVAL) and now - lastJerkSent >= 0.5 then
+                    lastLureJerk = now
+                    lastJerkSent = now
+                    sendInput("jerk")
+                end
+
+                setStatus(string.format("🎣 ตีเหยื่อปลอม: กรอสาย %.0f%%%s (%s)",
+                    reelSpd * 100,
+                    doJerk and " + กระตุก" or "",
+                    tostring(lureKey)
+                ))
+            end
+
+            task.wait(0.05)
+        else
+            if lureActive then
+                lureActive = false
+                if not running then
+                    releaseAll()
+                end
+            end
+            task.wait(0.08)
+        end
+    end
+end)
+
+-- ===== อ่านสัญญาณ Cue จากเกม (อ่านค่า Visible ของ UI ไม่ได้สแกนจอ) =====
+local function readCue()
+    local gui = lp:FindFirstChild("PlayerGui")
+    local ui = gui and gui:FindFirstChild("FishingUI")
+    local bottom = ui and ui:FindFirstChild("Bottom")
+    local c = bottom and bottom:FindFirstChild("Cue")
+    if not c then return false, 0 end
+
+    local rn = c:FindFirstChild("ReelNo")
+    local l = c:FindFirstChild("LeanL")
+    local r = c:FindFirstChild("LeanR")
+
+    local noReelCue = (rn and rn.Visible) and true or false
+    local lean = 0
+    if l and l.Visible then lean = -1 end
+    if r and r.Visible then lean = 1 end
+    return noReelCue, lean
+end
+
+local function ensureRod()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or not FC or not FC.RodTool then return end
+    local attr = FC.RodTool.Attribute
+    for _, p in ipairs({ char, lp:FindFirstChildOfClass("Backpack") }) do
+        if p then
+            for _, t in ipairs(p:GetChildren()) do
+                if t:IsA("Tool") and t:GetAttribute(attr) == true then
+                    if t.Parent ~= char then pcall(function() hum:EquipTool(t) end) end
+                    return
+                end
+            end
+        end
+    end
+end
+
+local ANGLES = { 0, 25, -25, 50, -50, 90, -90, 140 }
+local lockedDir = nil -- ทิศเหวี่ยงที่ล็อกไว้ตอนกดเปิดบอท (ไม่ตามกล้องอีก)
+local homeDir = nil   -- ทิศที่หันอยู่ตอนบันทึกจุดเดิม
+
+-- ล็อกทิศจากทิศที่ตัวละครหันอยู่ตอนนี้ (หันหน้าไปทางน้ำก่อนกดเปิด)
+local function lockFromCharacter()
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local lv = root.CFrame.LookVector
+    local f = Vector3.new(lv.X, 0, lv.Z)
+    if f.Magnitude < 0.01 then return false end
+    lockedDir = f.Unit
+    return true
+end
+
+-- หันตัวละครกลับไปทางทิศที่ล็อกไว้ (ถ้าเกมหมุนตัวละครไปทางอื่นหลังได้ปลา)
+local function faceLocked()
+    local want = lockedDir or homeDir
+    if not want then return end
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.SeatPart then return end -- ถ้านั่งเรืออยู่ ห้ามหมุน root.CFrame ไม่งั้นเรือจะบิด
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    local lv = root.CFrame.LookVector
+    local flat = Vector3.new(lv.X, 0, lv.Z)
+    if flat.Magnitude < 0.01 or flat.Unit:Dot(want) < 0.98 then
+        pcall(function()
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + want)
+        end)
+    end
+end
+
+local function remoteCast(angleIdx)
+    if not R_Cast then return false end
+    local f = lockedDir
+    if not f then
+        local cam = workspace.CurrentCamera
+        local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+        f = Vector3.new(look.X, 0, look.Z)
+        if f.Magnitude < 0.01 then f = Vector3.new(0, 0, -1) end
+        f = f.Unit
+        lockedDir = f
+    end
+    local a = math.rad(ANGLES[(angleIdx - 1) % #ANGLES + 1])
+    local dir = Vector3.new(f.X * math.cos(a) - f.Z * math.sin(a), 0, f.X * math.sin(a) + f.Z * math.cos(a)).Unit
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root and not (hum and hum.SeatPart) then
+        pcall(function() root.CFrame = CFrame.lookAt(root.Position, root.Position + dir) end)
+    end
+    local power = math.clamp(CAST_HOLD, 0, 1)
+    return pcall(R_Cast.FireServer, R_Cast, power, dir, currentLure(), nil, false)
+end
+
+-- ===== ลูปหลัก =====
+local token = 0
+local catches = 0
+local ePresses = 0
+local recalls = 0
+local autoToggle = nil
+
+-- ===== กลับจุดเดิมเมื่อโดนปลาดึงออกไป / ตกน้ำ =====
+local RETURN_HOME = true
+local homePos = nil -- จุดที่ยืนตอนกดเปิดบอท
+
+local function flatTo(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function saveHome()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum then return false end
+    if hum:GetState() == Enum.HumanoidStateType.Swimming then return false end
+    homePos = root.Position
+    local lv = root.CFrame.LookVector
+    local f = Vector3.new(lv.X, 0, lv.Z)
+    if f.Magnitude > 0.01 then
+        homeDir = f.Unit
+        lockedDir = homeDir -- ใช้ทิศนี้เหวี่ยงเบ็ดด้วย
+    end
+    return true
+end
+
+local function awayFromHome()
+    if not homePos then return false end
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return false end
+    -- ถ้านั่งตกบนเรืออยู่ ไม่ต้องเดินกลับจุดเดิม (ไม่งั้นจะวนขึ้น "กลับไปจุดตกปลาเดิม" ซ้ำ ๆ และไม่ยอมเหวี่ยงเบ็ด)
+    if hum.SeatPart ~= nil or lp:GetAttribute("InBoat") == true then return false end
+    return hum:GetState() == Enum.HumanoidStateType.Swimming or flatTo(root.Position, homePos) >= 6
+end
+
+local function returnHome(my, force)
+    if not homePos then return end
+    if not force and not RETURN_HOME then return end
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return end
+    if not awayFromHome() then return end
+
+    setStatus("↩ กลับไปจุดตกปลาเดิม", true)
+    local tStart = os.clock()
+    while (force or (running and my == token)) and os.clock() - tStart < 8 do
+        hum:MoveTo(homePos)
+        task.wait(0.2)
+        root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        if flatTo(root.Position, homePos) < 4 then break end
+    end
+
+    -- เดินต่อจนถึงจุดจริง ๆ (ลูปบนหยุดที่ 4 สตัด) ก่อนค่อยหยุดและหันหน้า
+    local t1 = os.clock()
+    while os.clock() - t1 < 2 do
+        root = char:FindFirstChild("HumanoidRootPart")
+        if not root or flatTo(root.Position, homePos) < 1.5 then break end
+        hum:MoveTo(homePos)
+        task.wait(0.1)
+    end
+
+    -- เดินกลับไม่ถึง (เช่นติดขอบท่าเรือ) -> วาปกลับ
+    root = char:FindFirstChild("HumanoidRootPart")
+    if root and flatTo(root.Position, homePos) >= 6 then
+        pcall(function() root.CFrame = CFrame.new(homePos + Vector3.new(0, 2, 0)) end)
+        task.wait(0.3)
+    end
+
+    -- สั่งหยุดเดิน ไม่ให้ตัวละครหมุนตามทิศเดินอีก แล้วค่อยหันไปทางน้ำ
+    root = char:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function() hum:MoveTo(root.Position) end)
+        task.wait(0.2)
+        faceLocked()
+    end
+end
+
+local function loop(my)
+    local lastPhase = phase()
+    local phaseSince = os.clock()
+    local waitSince = os.clock()
+    local lastTwitch, lastHaul, lastPull, lastStrike = 0, 0, 0, 0
+    local lastAwayCancel = 0
+    local castFails, angleIdx = 0, 1
+    local afterCatch = false
+    local noReel, noReelSince, forceHoldUntil = false, 0, 0
+    local maxCps = (FC and FC.Tug and FC.Tug.MaxClicksPerSecond) or 12
+    local holdPower = (FC and FC.Controls and FC.Controls.HoldReelPower) or 1
+    holdPower = math.clamp(holdPower, 0.1, 1)
+    ePresses = 0
+
+    while running and my == token do
+        if GuiService.MenuIsOpen then
+            task.wait(0.3)
+            continue
+        end
+
+        local ph = phase()
+        local now = os.clock()
+
+        if ph ~= lastPhase then
+            log("PHASE", ph)
+            if isWaitPhase(ph) then waitSince = now end
+            if ph == "idle" and (lastPhase == "landing" or lastPhase == "fight") then
+                afterCatch = true
+                catches = catches + 1
+                ePresses = 0
+                setStatus("✅ ตกได้ตัวที่ " .. catches, true)
+            end
+            lastPhase = ph
+            phaseSince = now
+        end
+
+        if RETURN_HOME and homePos and isWaitPhase(ph) and now - lastAwayCancel > 3 and awayFromHome() then
+            lastAwayCancel = now
+            setStatus("⚠ หลุดจากจุดเดิม ดึงเบ็ดกลับแล้วเดินกลับ", true)
+            sendInput("cancel")
+            task.wait(0.6)
+            continue
+        end
+
+        if ph == "idle" then
+            releaseAll()
+            if not afterCatch then
+                returnHome(my)
+                faceLocked()
+            end
+            if afterCatch then
+                afterCatch = false
+                task.wait(CATCH_WAIT)
+                faceLocked()
+                phaseSince = os.clock()
+            elseif now - phaseSince >= CAST_DELAY then
+                setStatus("🎣 กำลังเหวี่ยงเบ็ด (เหยื่อ: " .. tostring(currentLure()) .. ")")
+                ensureRod()
+                ePresses = 0
+                remoteCast(angleIdx)
+                log("CAST", "angleIdx", angleIdx)
+
+                local tc = os.clock()
+                while running and my == token and phase() == "idle" and os.clock() - tc < 4 do
+                    task.wait(0.1)
+                end
+
+                if phase() == "idle" then
+                    castFails = castFails + 1
+                    angleIdx = angleIdx + 1 -- ลองหันทิศอื่นรอบหน้า
+                    if AUTO_LURE and not gameSelectedLure() and #lureOrder > 1 then
+                        autoLureIdx = autoLureIdx % #lureOrder + 1 -- ลองเหยื่อตัวถัดไป
+                        log("LURE", "try", lureOrder[autoLureIdx])
+                    end
+                    setStatus("⚠ เหวี่ยงไม่ติด (" .. castFails .. ") ลองทิศอื่น — ยืนใกล้น้ำและมีเหยื่อไหม?", true)
+                    task.wait(castFails >= 4 and 3 or 1)
+                    phaseSince = os.clock()
+                else
+                    castFails = 0
+                    waitSince = os.clock()
+                    lastTwitch = os.clock()
+                end
+            end
+
+        elseif ph == "strike" then
+            setStatus("⚡ ตวัดเบ็ด")
+            local base = (strikeAt > 0 and now - strikeAt < 3) and strikeAt or phaseSince
+            local delay = STRIKE_DELAY
+            local ln = currentLure()
+            local w = FC and FC.Lures and FC.Lures[ln] and FC.Lures[ln].HookWindow
+            if w then delay = math.clamp(delay, w[1] + 0.03, math.max(w[1] + 0.03, w[2] - 0.08)) end
+            if now - base >= delay and now - lastStrike >= 0.35 then
+                lastStrike = now
+                sendInput("hookset")
+                log("HOOKSET", string.format("el=%.2f", now - base))
+            end
+
+        elseif ph == "fight" then
+            setStatus("🐟 กำลังสู้ปลา")
+            if tugOn or ((now - (T.at or 0)) < 1 and T.tg == true) or isTugPanelVisible() then
+                setReelV(0)
+                setSteer(0)
+                -- การยิงรีโมท pull จัดการโดย Heartbeat Auto Tug ด้านบนตามค่า TUG_CPS
+            else
+                local fresh = (now - (T.at or 0)) < 1
+                local te = fresh and tonumber(T.te) or 0
+                local snag = fresh and T.sn == true
+                local ld = fresh and tonumber(T.ld) or 0
+                local sd = fresh and tonumber(T.sd) or 0
+
+                -- กันสายขาด: ปล่อยม้วนเมื่อตึงเกิน
+                if RESPECT_REELNO or LINE_GUARD then
+                    if noReel then
+                        if te < 0.65 then
+                            noReel = false
+                        elseif now - noReelSince > MAX_NOREEL then
+                            noReel = false
+                            forceHoldUntil = now + 0.6
+                        end
+                    elseif te >= 0.88 and now > forceHoldUntil then
+                        noReel = true
+                        noReelSince = now
+                    end
+                else
+                    noReel = false
+                end
+
+                if snag then
+                    -- ติดสิ่งกีดขวาง: เอียงไปทาง sd และหยุดม้วน
+                    setReelV(0)
+                    setSteer(sd > 0 and 1 or (sd < 0 and -1 or 0))
+                else
+                    local cueNoReel, cueLean = false, 0
+                    if USE_CUE then cueNoReel, cueLean = readCue() end
+
+                    setReelV((noReel or cueNoReel) and 0 or holdPower)
+                    local s = 0
+                    if AUTO_STEER then
+                        if USE_CUE and cueLean ~= 0 then
+                            s = cueLean
+                        else
+                            s = ld > 0 and -1 or (ld < 0 and 1 or 0) -- เอียงสวนทางปลา
+                        end
+                        if INVERT_STEER then s = -s end
+                    end
+                    setSteer(s)
+                end
+            end
+
+        elseif ph == "landing" then
+            setReelV(0)
+            setSteer(0)
+            setStatus("🪝 ลากปลาขึ้นฝั่ง")
+            if now - lastHaul >= 0.3 then
+                lastHaul = now
+                sendInput("land")
+            end
+
+        elseif isWaitPhase(ph) then
+            if LURE_MODE and ph == "lure" then
+                -- ระบบตีเหยื่อปลอมจัดการกรอสาย + กระตุกเองจนเหยื่อกลับถึงฝั่งหรือปลากิน
+                task.wait(0.05)
+                continue
+            end
+            setReelV(0)
+            setSteer(0)
+            if not TWITCH_ON then
+                setStatus("🎣 รอปลากินเหยื่อ")
+            else
+                setStatus(string.format("🎣 กระตุกเหยื่อ (E) %d/%d  |  กด Q แล้ว %d ครั้ง", ePresses, RECALL_AFTER_E, recalls))
+                local needRecall = false
+                if RECALL_ENABLED then
+                    if ePresses >= RECALL_AFTER_E then
+                        needRecall = true
+                    elseif now - waitSince >= (RECALL_AFTER_E * TWITCH_PERIOD) + RECALL_SAFETY then
+                        needRecall = true
+                    end
+                end
+
+                if needRecall then
+                    ePresses = 0
+                    recalls = recalls + 1
+                    setStatus("↩ ดึงเบ็ดกลับด้วย Q แล้วเหวี่ยงใหม่", true)
+                    task.wait(0.12)
+                    sendInput("cancel")
+                    local tw = os.clock()
+                    while running and my == token and isWaitPhase(phase()) and os.clock() - tw < RECALL_WAIT do
+                        task.wait(0.05)
+                    end
+                    lastTwitch = os.clock()
+                    waitSince = os.clock()
+                    phaseSince = os.clock()
+                elseif now - lastTwitch >= math.max(TWITCH_PERIOD, 0.5) then
+                    lastTwitch = now
+                    -- กันส่ง jerk ถี่เกิน (ใช้ตัวจับเวลากลาง แม้มีหลายลูปทำงานซ้อนกัน)
+                    if now - lastJerkSent >= 0.5 then
+                        lastJerkSent = now
+                        sendInput("jerk")
+                        ePresses = ePresses + 1
+                    end
+                end
+            end
+        else
+            releaseAll()
+        end
+
+        task.wait(0.03)
+    end
+
+    releaseAll()
+    if my == token then
+        running = false
+        if autoToggle then autoToggle.set(false, true) end
+    end
+end
+
+local function startBot(preserveLock)
+    if running then return end
+    if not (R_Cast and R_Input) then
+        notify("ไม่พบ FishingRemotes ของเกม (ต้องอยู่ในแมพตกปลา)", "Error", 4)
+        if autoToggle then autoToggle.set(false, true) end
+        return
+    end
+    running = true
+    token = token + 1
+    if not (preserveLock and lockedDir) then
+        lockedDir = nil
+        lockFromCharacter() -- ล็อกทิศตามที่ตัวละครหันอยู่ตอนกดเปิด (ถ้าไม่ได้ จะใช้ทิศกล้องแทน)
+        if not saveHome() and not homePos then
+            notify("บันทึกจุดยืนไม่ได้ (อยู่ในน้ำ?) — ขึ้นมาบนบกแล้วเปิดใหม่", "Warning", 4)
+        end
+    end
+    catches, recalls, ePresses = 0, 0, 0
+    lastReel, lastSteer = -1, -99
+    setStatus("▶ เริ่มทำงานแล้ว", true)
+    task.spawn(loop, token)
+end
+
+local function stopBot()
+    running = false
+    token = token + 1
+    releaseAll()
+    setStatus("⏹ หยุดทำงานแล้ว", true)
+end
+
+--==================================================
+-- WALK : basics
+--==================================================
+
+local WalkSpeed = 24
+local walkToken = 0
+local walking = false
+
+local WATER_AVOID = true
+local WATER_MARGIN = 3
+local WATER_SCAN = 12
+
+local function getChar() return lp.Character end
+local function getRoot()
+    local char = getChar()
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+local function getHum()
+    local char = getChar()
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function cancelWalk(silent)
+    local had = walking
+    walkToken = walkToken + 1
+    walking = false
+    local hum, root = getHum(), getRoot()
+    if hum and root then pcall(function() hum:MoveTo(root.Position) end) end
+    if not silent then
+        notify(had and "หยุดเดินแล้ว" or "ไม่มีอะไรให้ยกเลิก", had and "Success" or "Warning", 2)
+    end
+end
+
+local function median(t)
+    table.sort(t)
+    return t[math.ceil(#t / 2)]
+end
+
+local function centroid(inst)
+    local xs, ys, zs = {}, {}, {}
+    local function add(p)
+        if p:IsA("BasePart") then
+            local pos = p.Position
+            xs[#xs + 1], ys[#ys + 1], zs[#zs + 1] = pos.X, pos.Y, pos.Z
+        end
+    end
+    add(inst)
+    for i, d in ipairs(inst:GetDescendants()) do
+        if i > 4000 then break end
+        add(d)
+    end
+    if #xs == 0 then return nil end
+    return Vector3.new(median(xs), median(ys), median(zs))
+end
+
+local function findPath(path)
+    local cur = workspace
+    for part in string.gmatch(path, "[^%.]+") do
+        cur = cur and cur:FindFirstChild(part)
+        if not cur then return nil end
+    end
+    return cur
+end
+
+local function attrPosition(name)
+    local v = workspace:GetAttribute(name)
+    if typeof(v) == "CFrame" then return v.Position end
+    if typeof(v) == "Vector3" then return v end
+    return nil
+end
+
+local function findOwned(folderPath)
+    local folder = findPath(folderPath)
+    if not folder then return nil end
+    local uid = lp.UserId
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:GetAttribute("Owner") == uid or child.Name:find(tostring(uid), 1, true) then
+            return child
+        end
+    end
+    return nil
+end
+
+local function deepFindByKeyword(keyword)
+    local key = string.lower(keyword)
+    local roots = { workspace }
+    local town = workspace:FindFirstChild("Town")
+    if town then roots = { town } end
+
+    for _, root in ipairs(roots) do
+        local stack = { { root, 0 } }
+        local visited = 0
+        while #stack > 0 and visited < 6000 do
+            local item = table.remove(stack)
+            local inst, depth = item[1], item[2]
+            for _, c in ipairs(inst:GetChildren()) do
+                visited = visited + 1
+                if string.find(string.lower(c.Name), key, 1, true) then
+                    return c
+                end
+                if depth < 3 then
+                    stack[#stack + 1] = { c, depth + 1 }
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function resolve(def)
+    if def.Attr then
+        local p = attrPosition(def.Attr)
+        if p then return p, "attr:" .. def.Attr end
+    end
+    if def.Pos then return def.Pos, "pos" end
+
+    local inst
+    if def.Owned then inst = findOwned(def.Owned) end
+
+    if not inst and def.Paths then
+        for _, p in ipairs(def.Paths) do
+            inst = findPath(p)
+            if inst then break end
+        end
+    end
+    if not inst and def.Path then
+        inst = findPath(def.Path)
+    end
+    if not inst and def.Keyword then
+        inst = deepFindByKeyword(def.Keyword)
+        if inst then
+            log("WALK", "keyword '" .. def.Keyword .. "' -> " .. inst:GetFullName())
+        end
+    end
+
+    if not inst then return nil end
+    return centroid(inst)
+end
+
+local function flatDist(a, b)
+    return ((a - b) * Vector3.new(1, 0, 1)).Magnitude
+end
+
+--==================================================
+-- WALK : water detection
+--==================================================
+
+local STRONG_WATER = { "water", "river", "ocean", "canal", "swim", "pond", "rapid" }
+local WEAK_WATER = { "sea", "lake" }
+
+local function isWaterInstance(inst)
+    if not inst then return false end
+    if inst == workspace.Terrain then return false end
+    local n = string.lower(inst.Name)
+    for _, k in ipairs(STRONG_WATER) do
+        if string.find(n, k, 1, true) then return true end
+    end
+    for _, k in ipairs(WEAK_WATER) do
+        if string.find(n, "%f[%a]" .. k .. "%f[^%a]") then return true end
+    end
+    return false
+end
+
+local function isWaterHit(hit)
+    if not hit then return false end
+    if hit.Instance == workspace.Terrain then
+        return hit.Material == Enum.Material.Water
+    end
+    return isWaterInstance(hit.Instance)
+end
+
+local function groundHit(pos)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { getChar() }
+    return workspace:Raycast(pos + Vector3.new(0, 8, 0), Vector3.new(0, -80, 0), params)
+end
+
+local function isWaterPos(pos)
+    local hit = groundHit(pos)
+    if not hit then return true end
+    return isWaterHit(hit)
+end
+
+local function landPos(pos)
+    local hit = groundHit(pos)
+    if not hit then return nil end
+    if isWaterHit(hit) then return nil end
+    if hit.Normal.Y < 0.5 then return nil end
+    return hit.Position + Vector3.new(0, 3, 0)
+end
+
+local function findLandSpot(target, maxRadius)
+    maxRadius = maxRadius or 60
+    local root = getRoot()
+    local from = (root and root.Position) or target
+    local best, bestScore = nil, math.huge
+
+    for r = 0, maxRadius, 4 do
+        for i = 0, 23 do
+            local ang = (i / 24) * math.pi * 2
+            local probe = target + Vector3.new(math.cos(ang) * r, 0, math.sin(ang) * r)
+            local hit = groundHit(probe)
+            if hit and not isWaterHit(hit) and hit.Normal.Y >= 0.5 then
+                local cand = hit.Position + Vector3.new(0, 3, 0)
+                if math.abs(cand.Y - target.Y) <= 25 then
+                    local score = r + flatDist(cand, from) * 0.2 + (1 - hit.Normal.Y) * 30
+                    if score < bestScore then
+                        best, bestScore = cand, score
+                    end
+                end
+            end
+        end
+        if best and r >= 8 then break end
+    end
+    return best
+end
+
+local function keepAwayFromWater(pos)
+    local cur = pos
+    for _ = 1, 3 do
+        local moved = false
+        for i = 0, 7 do
+            local ang = (i / 8) * math.pi * 2
+            local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+            local hit = groundHit(cur + dir * WATER_MARGIN)
+            if hit and isWaterHit(hit) then
+                local land = landPos(cur - dir * 2)
+                if land then
+                    cur = land
+                    moved = true
+                    break
+                end
+            end
+        end
+        if not moved then break end
+    end
+    return cur
+end
+
+local function waterAhead(fromPos, toPos, dist)
+    local flat = (toPos - fromPos) * Vector3.new(1, 0, 1)
+    if flat.Magnitude < 0.5 then return false end
+    local dir = flat.Unit
+    local d = 3
+    local scanned = 0
+    while d <= dist and scanned < 8 do
+        local hit = groundHit(fromPos + dir * d)
+        if (not hit) or isWaterHit(hit) then return true end
+        d = d + 3
+        scanned = scanned + 1
+    end
+    return false
+end
+
+local function snapToGround(pos)
+    local hit = groundHit(pos)
+    if hit then return hit.Position + Vector3.new(0, 3, 0) end
+    return pos
+end
+
+local function createAgentPath()
+    local ok, p = pcall(function()
+        local params = {
+            AgentRadius = 2,
+            AgentHeight = 5,
+            AgentCanJump = true,
+            AgentCanClimb = true,
+        }
+        if WATER_AVOID then
+            params.Costs = { Water = 20 }
+        end
+        return PathfindingService:CreatePath(params)
+    end)
+    if ok and p then return p end
+
+    log("WALK", "CreatePath with Costs failed, retrying without costs")
+    local ok2, p2 = pcall(function()
+        return PathfindingService:CreatePath({
+            AgentRadius = 2,
+            AgentHeight = 5,
+            AgentCanJump = true,
+            AgentCanClimb = true,
+        })
+    end)
+    if ok2 and p2 then return p2 end
+
+    local ok3, p3 = pcall(function() return PathfindingService:CreatePath() end)
+    if ok3 then return p3 end
+    return nil
+end
+
+--==================================================
+-- WALK : movement
+--==================================================
+
+local function walkTo(target, label, escape)
+    local hum, root = getHum(), getRoot()
+    if not hum or not root or hum.Health <= 0 then
+        return notify("ตัวละครยังไม่พร้อม", "Warning", 2)
+    end
+
+    if running and autoToggle then autoToggle.set(false) end
+
+    walkToken = walkToken + 1
+    local my = walkToken
+    walking = true
+
+    notify(string.format("กำลังเดินไป %s (ห่าง %d สตัด)", label, math.floor((root.Position - target).Magnitude)), "Success", 2)
+
+    task.spawn(function()
+        local origSpeed = hum.WalkSpeed
+        hum.WalkSpeed = WalkSpeed
+
+        local arrived = false
+        local stoppedByWater = false
+
+        for attempt = 1, 4 do
+            if walkToken ~= my then break end
+            root = getRoot()
+            if not root then break end
+            if (root.Position - target).Magnitude < 6 then arrived = true break end
+
+            local waypoints
+            local pathObj = createAgentPath()
+
+            if pathObj then
+                local okPath = pcall(function() pathObj:ComputeAsync(root.Position, target) end)
+                if okPath and pathObj.Status == Enum.PathStatus.Success then
+                    waypoints = pathObj:GetWaypoints()
+                end
+            end
+
+            if not waypoints then
+                log("WALK", label .. " path failed (attempt " .. attempt .. "), walking straight")
+                waypoints = { { Position = target, Action = Enum.PathWaypointAction.Walk } }
+            end
+
+            for _, wp in ipairs(waypoints) do
+                if walkToken ~= my then break end
+                root = getRoot()
+                if not root then break end
+
+                if WATER_AVOID and (not escape) and wp.Position then
+                    local d = flatDist(root.Position, wp.Position)
+                    if d > 1 and waterAhead(root.Position, wp.Position, math.min(WATER_SCAN, d)) then
+                        stoppedByWater = true
+                        log("WALK", "water ahead, stopping at the bank")
+                        break
+                    end
+                end
+
+                if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                hum:MoveTo(wp.Position)
+
+                local t1, stuckT, lastPos = os.clock(), os.clock(), root.Position
+                local lastLand = nil
+                if not isWaterPos(root.Position) then lastLand = root.Position end
+
+                while walkToken == my do
+                    task.wait(0.1)
+                    root = getRoot()
+                    if not root or hum.Health <= 0 then break end
+                    if flatDist(root.Position, wp.Position) < 3.5 then break end
+
+                    if not escape and hum:GetState() == Enum.HumanoidStateType.Swimming then
+                        stoppedByWater = true
+                        local back = lastLand
+                        if not back then back = findLandSpot(root.Position, 40) end
+                        if back then
+                            log("WALK", "swimming detected, backing out to dry ground")
+                            hum:MoveTo(back)
+                            task.wait(0.7)
+                        else
+                            log("WALK", "swimming detected but no land found nearby")
+                        end
+                        break
+                    end
+
+                    if not isWaterPos(root.Position) then
+                        lastLand = root.Position
+                    end
+
+                    if (root.Position - lastPos).Magnitude > 1 then
+                        lastPos, stuckT = root.Position, os.clock()
+                    elseif os.clock() - stuckT > 0.8 then
+                        hum.Jump = true
+                        stuckT = os.clock()
+                    end
+                    if os.clock() - t1 > 6 then break end
+                end
+
+                if stoppedByWater then break end
+            end
+
+            if stoppedByWater then break end
+
+            root = getRoot()
+            if root and (root.Position - target).Magnitude < 8 then arrived = true break end
+        end
+
+        if walkToken == my then
+            walking = false
+            local hh, rr = getHum(), getRoot()
+            if hh and rr then hh:MoveTo(rr.Position) end
+            if arrived then
+                notify("ถึงแล้ว: " .. label, "Success", 2)
+            elseif stoppedByWater then
+                notify("หยุดที่ขอบน้ำใกล้ " .. label, "Warning", 4)
+            else
+                notify("เดินไป " .. label .. " ไม่ถึง (ทางถูกบล็อกหรือข้ามน้ำ)", "Warning", 4)
+            end
+        end
+        local h = getHum()
+        if h then h.WalkSpeed = origSpeed end
+    end)
+end
+
+local function goTo(def)
+    local label = def.Label or def.Name or "จุดหมาย"
+    local raw = resolve(def)
+    if not raw then
+        log("WALK", "Could not resolve: " .. label)
+        return notify("ไม่พบในเซิร์ฟเวอร์นี้: " .. label .. " (ลองกดสแกนจุดตกปลา)", "Error", 4)
+    end
+
+    local target = snapToGround(raw)
+
+    if WATER_AVOID then
+        if isWaterPos(target) then
+            local land = findLandSpot(raw, 60)
+            if land then
+                target = land
+                log("WALK", "target was in water, moved to the nearest bank")
+            else
+                notify("ไม่พบพื้นดินแห้งใกล้ " .. label .. " — ยืนอยู่ที่เดิม", "Warning", 4)
+                return
+            end
+        end
+        target = keepAwayFromWater(target)
+    end
+
+    task.spawn(function()
+        local root = getRoot()
+        if WATER_AVOID and root and isWaterPos(root.Position) then
+            local land = findLandSpot(root.Position, 40)
+            if land then
+                log("WALK", "currently in water, walking out to shore first")
+                walkTo(keepAwayFromWater(land), "ฝั่ง", true)
+
+                local myWalk = walkToken
+                local tEsc = os.clock()
+                while walkToken == myWalk and walking and os.clock() - tEsc < 15 do
+                    task.wait(0.2)
+                end
+            end
+        end
+
+        log("WALK", string.format("%s -> %.1f, %.1f, %.1f", label, target.X, target.Y, target.Z))
+        walkTo(target, label)
+    end)
+end
+
+--==================================================
+-- WINDOW
+--==================================================
+
+Library:SetDefaultTheme("Nebula")
+
+local Window = Library:CreateWindow({
+    Name = SCRIPT_NAME,
+    Icon = "rbxassetid://100350749665453",
+    LoadingSubtitle = SCRIPT_VERSION,
+    ToggleUIKeybind = "RightControl",
+
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = ROOT_FOLDER,
+        FileName = "Config",
+    },
+
+    ToggleButton = {
+        Platform = "Mobile"
+    },
+
+    Home = {
+        Title = "ยินดีต้อนรับสู่ " .. SCRIPT_NAME,
+        Tier = SCRIPT_VERSION,
+        Discord = "https://discord.gg/Hhq5BVkSQ",
+        Website = "https://discord.gg/Hhq5BVkSQ",
+        Features = false,
+        Stats = { "Players", "Session", "FPS", "Ping" },
+    },
+})
+
+--==================================================
+-- TABS
+--==================================================
+
+local FarmTab     = Window:CreateTab({ Name = "ตกปลา",        Icon = "bot" })
+local LureTab     = Window:CreateTab({ Name = "ตีเหยื่อปลอม", Icon = "target" })
+local SpearTab    = Window:CreateTab({ Name = "หน้าไม้ยิงปลา", Icon = "crosshair" })
+local WalkTab     = Window:CreateTab({ Name = "เดินทาง",      Icon = "map" })
+local BoatTab     = Window:CreateTab({ Name = "เบิกเรือ",      Icon = "map" })
+local SellTab     = Window:CreateTab({ Name = "ขายปลา",       Icon = "shopping-bag" })
+local SettingsTab = Window:CreateTab({ Name = "ตั้งค่า",      Icon = "settings" })
+
+--==================================================
+-- FARM (left)
+--==================================================
+
+local CastBox = FarmTab:AddLeftGroupbox({ Name = "โยนเบ็ดและตวัดเบ็ด", Icon = "bot" })
+
+autoToggle = makeToggle(CastBox, "ออโต้ตกปลา (เปิด/ปิด)", false, "AutoFish", function(on)
+    if on then startBot() else stopBot() end
+end)
+
+-- ===== เมนูเลือกเหยื่อ =====
+local function lureLabel(k)
+    local d = FC and FC.Lures and FC.Lures[k]
+    local n = type(d) == "table" and (d.DisplayName or d.Name or d.Label)
+    if n and tostring(n) ~= k then return tostring(n) .. " (" .. k .. ")" end
+    return tostring(k)
+end
+
+local AUTO_LABEL = "ออโต้ (ตามที่เกมเลือก)"
+local lureLabels, labelToKey = { AUTO_LABEL }, {}
+do
+    local seen = {}
+    local function add(k)
+        k = tostring(k)
+        if seen[k] then return end
+        seen[k] = true
+        local l = lureLabel(k)
+        lureLabels[#lureLabels + 1] = l
+        labelToKey[l] = k
+    end
+    for _, k in ipairs(lureOrder) do add(k) end
+    if FC and type(FC.Lures) == "table" then
+        local rest = {}
+        for k in pairs(FC.Lures) do rest[#rest + 1] = tostring(k) end
+        table.sort(rest)
+        for _, k in ipairs(rest) do add(k) end
+    end
+end
+
+local function pickLure(v)
+    if type(v) == "table" then v = v[1] end
+    v = tostring(v)
+    if v == AUTO_LABEL then
+        AUTO_LURE = true
+        notify("เหยื่อ: ออโต้", "Success", 2)
+        return
+    end
+    local k = labelToKey[v]
+    if k then
+        AUTO_LURE = false
+        LURE_NAME = k
+        notify("ใช้เหยื่อ: " .. v, "Success", 2)
+    end
+end
+
+local okDd = false
+for _, cur in ipairs({ { AUTO_LABEL }, AUTO_LABEL }) do
+    okDd = pcall(function()
+        CastBox:CreateDropdown({
+            Name = "เลือกเหยื่อ",
+            Options = lureLabels,
+            CurrentOption = cur,
+            MultipleOptions = false,
+            Flag = "LureChoice",
+            Callback = pickLure,
+        })
+    end)
+    if okDd then break end
+end
+if not okDd then
+    makeCycle(CastBox, "เลือกเหยื่อ", lureLabels, 1, pickLure)
+end
+
+makeSlider(CastBox, "ดีเลย์ตวัดเบ็ด (วินาที)", 0, 1, 0.05, STRIKE_DELAY, " วิ", "StrikeDelay",
+    { 0.1, 0.2, 0.3, 0.4, 0.5, 0.7 }, function(v) STRIKE_DELAY = v end)
+
+makeSlider(CastBox, "พลังเหวี่ยงเบ็ด (0-1)", 0.1, 1, 0.05, CAST_HOLD, "", "CastPower",
+    { 0.3, 0.5, 0.7, 0.85, 1 }, function(v) CAST_HOLD = v end)
+
+makeToggle(CastBox, "กระตุกเหยื่อด้วย E", TWITCH_ON, "TwitchOn", function(on) TWITCH_ON = on end)
+
+makeSlider(CastBox, "กด E ทุกๆ (วินาที)", 0.2, 3, 0.1, TWITCH_PERIOD, " วิ", "TwitchPeriod",
+    { 0.5, 1.0, 1.5, 2.0, 3.0 }, function(v) TWITCH_PERIOD = v end)
+
+makeToggle(CastBox, "ดึงเบ็ดกลับด้วย Q เมื่อกด E ครบ", RECALL_ENABLED, "RecallEnabled",
+    function(on) RECALL_ENABLED = on end)
+
+makeSlider(CastBox, "กด E ครบกี่ครั้งแล้วกด Q", 1, 30, 1, RECALL_AFTER_E, " ครั้ง", "RecallAfterE",
+    { 3, 5, 8, 10, 15, 20 }, function(v) RECALL_AFTER_E = math.max(1, math.floor(v)) end)
+
+makeSlider(CastBox, "รอหลังกด Q (วินาที)", 0.2, 4, 0.1, RECALL_WAIT, " วิ", "RecallWait",
+    { 0.5, 1.0, 1.5, 2.0, 3.0 }, function(v) RECALL_WAIT = v end)
+
+makeToggle(CastBox, "ถังเต็ม: ทิ้งปลาตัวใหม่อัตโนมัติ (ทุกราคา)", DROP_NEW, "DropNew", function(on) DROP_NEW = on end)
+
+makeToggle(CastBox, "ทิ้งปลาราคาต่ำกว่าที่ตั้งออกจากถัง", AUTO_CLEAN, "AutoClean", function(on) AUTO_CLEAN = on end)
+
+makeSlider(CastBox, "ราคาขั้นต่ำที่เก็บไว้", 0, 2000, 50, MIN_PRICE, " เงิน", "MinPrice",
+    { 50, 100, 200, 500, 1000 }, function(v) MIN_PRICE = v end)
+
+CastBox:CreateButton({
+    Name = "ล็อกทิศเหวี่ยงใหม่ (ตามทิศที่ตัวละครหันอยู่)",
+    Callback = function()
+        if lockFromCharacter() then
+            notify("ล็อกทิศใหม่แล้ว (ตามทิศที่ตัวละครหันอยู่)", "Success", 3)
+        else
+            lockedDir = nil
+            notify("อ่านทิศตัวละครไม่ได้ จะใช้ทิศกล้องแทน", "Warning", 3)
+        end
+    end,
+})
+
+--==================================================
+-- FARM (right)
+--==================================================
+
+local FightBox = FarmTab:AddRightGroupbox({ Name = "สู้ปลา", Icon = "shield" })
+
+makeToggle(FightBox, "ปล่อยม้วนเมื่อสายตึงเกิน (กันสายขาด)", RESPECT_REELNO, "SmartFight", function(on) RESPECT_REELNO = on end)
+makeToggle(FightBox, "ป้องกันสายเพิ่มเติม", LINE_GUARD, "LineGuard", function(on) LINE_GUARD = on end)
+
+makeSlider(FightBox, "ปล่อยม้วนนานสุด (วินาที)", 0.3, 4, 0.1, MAX_NOREEL, " วิ", "MaxNoReel",
+    { 0.5, 1.0, 1.5, 2.5, 4.0 }, function(v) MAX_NOREEL = v end)
+
+makeToggle(FightBox, "โดนปลาดึงออกไป: กลับจุดเดิมเอง", RETURN_HOME, "ReturnHome", function(on) RETURN_HOME = on end)
+
+makeToggle(FightBox, "เอียงเบ็ดอัตโนมัติ (A/D)", AUTO_STEER, "AutoSteer", function(on) AUTO_STEER = on end)
+makeToggle(FightBox, "กลับทิศ A/D", INVERT_STEER, "InvertSteer", function(on) INVERT_STEER = on end)
+makeToggle(FightBox, "ใช้สัญญาณจากเกมตอนสู้ปลา ", USE_CUE, "UseCue", function(on) USE_CUE = on end)
+makeToggle(FightBox, "ออโต้คลิกรัวปลาดึงสู้ ", AUTO_TUG, "AutoTug", function(on) AUTO_TUG = on end)
+makeSlider(FightBox, "ความเร็วคลิกปลาดึงสู้ (ครั้ง/วิ)", 1, 60, 1, TUG_CPS, " /วิ", "TugCPS",
+    { 14, 20, 28, 35, 45, 60 }, function(v) TUG_CPS = math.max(1, math.floor(v)) end)
+makeToggle(FightBox, "โหมดแตะมือถือตอนดึงสู้ (แรงขึ้น 1.4x)", TUG_TOUCH_BOOST, "TugTouchBoost", function(on) TUG_TOUCH_BOOST = on end)
+
+-- สวิตช์ Anti-AFK (อยู่แท็บตกปลา ฝั่งขวา)
+makeToggle(FightBox, "กันโดนเตะ AFK (20 นาที)", true, "AntiAfk", function(on) antiAfkOn = on end)
+
+--==================================================
+-- LURE TAB (ระบบตีเหยื่อปลอม แยกเมนูออกมา)
+--==================================================
+
+local LureMainBox = LureTab:AddLeftGroupbox({ Name = "ระบบตีเหยื่อปลอม (กรอสาย + กระตุก)", Icon = "target" })
+
+local lureToggle
+lureToggle = makeToggle(LureMainBox, "เปิดระบบตีเหยื่อปลอม (โยน+กรอ+กระตุกอัตโนมัติ)", LURE_MODE, "LureMode", function(on)
+    LURE_MODE = on
+    if on then
+        if not running then
+            startBot()
+            if autoToggle then autoToggle.set(true, true) end
+        end
+        notify("เปิดระบบตีเหยื่อปลอมแล้ว (โยนเบ็ด + กรอสาย + กระตุกอัตโนมัติ)", "Success", 2)
+    else
+        if running then
+            stopBot()
+            if autoToggle then autoToggle.set(false, true) end
+        end
+        notify("ปิดระบบตีเหยื่อปลอมแล้ว", "Success", 2)
+    end
+end)
+
+local okLurePick = false
+for _, cur in ipairs({ { AUTO_LABEL }, AUTO_LABEL }) do
+    okLurePick = pcall(function()
+        LureMainBox:CreateDropdown({
+            Name = "เลือกเหยื่อปลอม",
+            Options = lureLabels,
+            CurrentOption = cur,
+            MultipleOptions = false,
+            Flag = "LureTabChoice",
+            Callback = pickLure,
+        })
+    end)
+    if okLurePick then break end
+end
+if not okLurePick then
+    makeCycle(LureMainBox, "เลือกเหยื่อปลอม", lureLabels, 1, pickLure)
+end
+
+local LURE_STYLES = {
+    "ออโต้ตามเหยื่อ (แนะนำ)",
+    "กรอสาย + กระตุกพร้อมกัน",
+    "กรอหยุดสลับกระตุก (Stop & Go)",
+    "กรอสายอย่างเดียว",
+}
+
+local okLureStyle = false
+for _, cur in ipairs({ { LURE_STYLES[1] }, LURE_STYLES[1] }) do
+    okLureStyle = pcall(function()
+        LureMainBox:CreateDropdown({
+            Name = "รูปแบบการกรอสาย",
+            Options = LURE_STYLES,
+            CurrentOption = cur,
+            MultipleOptions = false,
+            Flag = "LureStyle",
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v then LURE_STYLE = tostring(v) end
+            end,
+        })
+    end)
+    if okLureStyle then break end
+end
+if not okLureStyle then
+    makeCycle(LureMainBox, "รูปแบบการกรอสาย", LURE_STYLES, 1, function(v) LURE_STYLE = tostring(v) end)
+end
+
+makeSlider(LureMainBox, "ความเร็วกรอสาย (0.1 - 1.0)", 0.1, 1.0, 0.05, LURE_REEL_SPEED, "", "LureReelSpeed",
+    { 0.3, 0.5, 0.7, 0.85, 1.0 }, function(v) LURE_REEL_SPEED = v end)
+
+makeToggle(LureMainBox, "กระตุกเหยื่อ (E) พร้อมกรอสาย", LURE_JERK_ON, "LureJerkOn", function(on)
+    LURE_JERK_ON = on
+end)
+
+makeSlider(LureMainBox, "กระตุกทุกๆ (วินาที)", 0.5, 4.0, 0.1, LURE_JERK_INTERVAL, " วิ", "LureJerkInterval",
+    { 0.5, 0.8, 1.0, 1.5, 2.0, 3.0 }, function(v) LURE_JERK_INTERVAL = v end)
+
+local LureExtraBox = LureTab:AddRightGroupbox({ Name = "ตั้งค่าเสริม (Stop & Go / ซิกแซก)", Icon = "sliders" })
+
+makeSlider(LureExtraBox, "กรอสายนาน (Stop & Go)", 0.5, 5.0, 0.1, LURE_REEL_TIME, " วิ", "LureReelTime",
+    { 0.8, 1.2, 1.5, 2.0, 3.0 }, function(v) LURE_REEL_TIME = v end)
+
+makeSlider(LureExtraBox, "หยุดพักนาน (Stop & Go)", 0.3, 3.0, 0.1, LURE_PAUSE_TIME, " วิ", "LurePauseTime",
+    { 0.5, 0.9, 1.2, 1.8, 2.5 }, function(v) LURE_PAUSE_TIME = v end)
+
+makeToggle(LureExtraBox, "ส่ายคันซิกแซก (A/D) ระหว่างกรอสาย", LURE_ZIGZAG, "LureZigzag", function(on)
+    LURE_ZIGZAG = on
+end)
+
+LureExtraBox:CreateButton({
+    Name = "ล็อกทิศเหวี่ยงใหม่ (ตามทิศที่ตัวละครหัน)",
+    Callback = function()
+        if lockFromCharacter() then
+            saveHome()
+            notify("ล็อกทิศเหวี่ยงใหม่แล้ว", "Success", 2)
+        else
+            lockedDir = nil
+            notify("อ่านทิศตัวละครไม่ได้ จะใช้ทิศกล้องแทน", "Warning", 2)
+        end
+    end,
+})
+
+--==================================================
+-- WALK (left)
+--==================================================
+
+local WalkCtl = WalkTab:AddLeftGroupbox({ Name = "ควบคุมการเดิน", Icon = "map" })
+
+makeSlider(WalkCtl, "ความเร็วเดิน", 16, 60, 2, WalkSpeed, " สตัด/วิ", "WalkSpeedValue",
+    { 16, 24, 32, 40, 50 }, function(v) WalkSpeed = v end)
+
+makeToggle(WalkCtl, "อยู่บนบกเสมอ (ไม่ลงน้ำ)", WATER_AVOID, "WaterAvoid",
+    function(on) WATER_AVOID = on end)
+
+makeSlider(WalkCtl, "ระยะห่างจากน้ำ (สตัด)", 1, 10, 1, WATER_MARGIN, " สตัด", "WaterMargin",
+    { 2, 3, 4, 6, 8 }, function(v) WATER_MARGIN = math.max(1, math.floor(v)) end)
+
+WalkCtl:CreateButton({
+    Name = "หยุดเดิน",
+    Callback = function() cancelWalk(false) end,
+})
+
+WalkCtl:CreateButton({
+    Name = "ถอยกลับขึ้นฝั่งเดี๋ยวนี้",
+    Callback = function()
+        local root = getRoot()
+        if not root then return notify("ตัวละครยังไม่พร้อม", "Warning", 2) end
+        local land = findLandSpot(root.Position, 40)
+        if land then
+            walkTo(keepAwayFromWater(land), "พื้นดิน", true)
+        else
+            notify("ไม่พบพื้นดินใกล้ๆ", "Warning", 3)
+        end
+    end,
+})
+
+WalkCtl:CreateButton({
+    Name = "ทดสอบน้ำ: ตอนนี้อยู่ในน้ำไหม?",
+    Callback = function()
+        local root = getRoot()
+        if not root then return notify("ตัวละครยังไม่พร้อม", "Warning", 2) end
+        local wet = isWaterPos(root.Position)
+        local hit = groundHit(root.Position)
+        local mat = "ไม่มี"
+        if hit then
+            if hit.Instance == workspace.Terrain then
+                mat = tostring(hit.Material)
+            else
+                mat = hit.Instance.Name
+            end
+        end
+        notify((wet and "💧 อยู่ในน้ำ | วัสดุที่โดน = " or "✅ พื้นดินแห้ง | วัสดุที่โดน = ") .. mat,
+            wet and "Warning" or "Success", 4)
+    end,
+})
+
+WalkCtl:CreateButton({
+    Name = "บ้านของฉัน [เดินไป]",
+    Callback = function() goTo({ Label = "บ้านของฉัน", Name = "บ้านของฉัน", Owned = "Town.Plots" }) end,
+})
+
+WalkCtl:CreateButton({
+    Name = "เรือของฉัน [เดินไป]",
+    Callback = function() goTo({ Label = "เรือของฉัน", Name = "เรือของฉัน", Owned = "Boats" }) end,
+})
+
+WalkCtl:CreateButton({
+    Name = "มอเตอร์ไซค์ของฉัน [เดินไป]",
+    Callback = function() goTo({ Label = "มอเตอร์ไซค์ของฉัน", Name = "มอเตอร์ไซค์ของฉัน", Owned = "Motos" }) end,
+})
+
+WalkCtl:CreateButton({
+    Name = "คัดลอกพิกัดปัจจุบัน",
+    Callback = function()
+        local root = getRoot()
+        if not root then return notify("ตัวละครยังไม่พร้อม", "Warning", 2) end
+        local p = root.Position
+        copyText(string.format("Vector3.new(%.3f, %.3f, %.3f)", p.X, p.Y, p.Z))
+        notify(string.format("คัดลอกแล้ว: %.1f, %.1f, %.1f", p.X, p.Y, p.Z), "Success", 2)
+    end,
+})
+
+local pointButtons = {}
+local fishSpotsBox = nil
+
+local function addPoint(def, register)
+    local box = fishSpotsBox
+    if not box then return nil end
+    local btn = box:CreateButton({
+        Name = def.Name .. "  [เดินไป]",
+        Callback = function() goTo(def) end,
+    })
+    if register then
+        pointButtons[#pointButtons + 1] = { def = def, btn = btn }
+    end
+    return btn
+end
+
+local function hideButton(btn)
+    if not btn then return false end
+    for _, m in ipairs({ "SetVisible", "Hide" }) do
+        if type(btn[m]) == "function" and pcall(btn[m], btn, false) then return true end
+    end
+    return false
+end
+
+local function addPointsTo(box, list, register)
+    for _, def in ipairs(list) do
+        local btn = box:CreateButton({
+            Name = def.Name .. "  [เดินไป]",
+            Callback = function() goTo(def) end,
+        })
+        if register then
+            pointButtons[#pointButtons + 1] = { def = def, btn = btn }
+        end
+    end
+end
+
+fishSpotsBox = WalkTab:AddLeftGroupbox({ Name = "จุดตกปลา / แม่น้ำ", Icon = "map" })
+
+local RIVER = {
+    { Name = "แม่น้ำสายหลัก",      Label = "แม่น้ำสายหลัก",      Path = "Town.ZoneGates.ZoneGate_river",     Keyword = "zonegate_river" },
+    { Name = "แม่น้ำตอนล่าง/คลอง", Label = "แม่น้ำตอนล่าง",      Path = "Town.BossSign_canal",               Keyword = "bossign_canal" },
+    { Name = "ป่าชายเลน",          Label = "ป่าชายเลน",          Path = "Town.ZoneGates.ZoneGate_mangrove",  Keyword = "zonegate_mangrove" },
+    { Name = "ทางเข้าอ่างเก็บน้ำ",  Label = "ทางเข้าอ่างเก็บน้ำ",  Path = "Town.ZoneGates.ZoneGate_reservoir", Keyword = "zonegate_reservoir" },
+    { Name = "อ่างเก็บน้ำ",         Label = "อ่างเก็บน้ำ",         Path = "Town.Dressing.Reservoir",           Keyword = "reservoir" },
+    { Name = "ท่าเรือแพเหยื่อ",     Label = "ท่าเรือแพเหยื่อ",     Path = "Town.Dressing.TownPiers.BaitRaft",  Keyword = "baitraft" },
+    { Name = "ท่าเทียบเรือ",        Label = "ท่าเทียบเรือ",        Path = "Town.River.BoatDock",               Keyword = "boatdock" },
+    { Name = "ท่าเรืออีเวนต์",      Label = "ท่าเรืออีเวนต์",      Path = "Town.Island.EventPier",             Keyword = "eventpier" },
+    { Name = "เขื่อน",              Label = "เขื่อน",              Path = "Town.Dam",                          Keyword = "dam" },
+    { Name = "สวนบัว",              Label = "สวนบัว",              Path = "Town.Dressing.LotusPond",           Keyword = "lotuspond" },
+    { Name = "ลอยเวิลด์",           Label = "ลอยเวิลด์",           Path = "LoyWorld",                          Keyword = "loyworld" },
+}
+
+local CUSTOM_SPOTS = {
+    { Name = "จุดของฉัน #1", Label = "จุดของฉัน #1", Pos = Vector3.new(36.256, 11.761, -127.314) },
+}
+
+addPointsTo(fishSpotsBox, RIVER, true)
+addPointsTo(fishSpotsBox, CUSTOM_SPOTS, true)
+
+fishSpotsBox:CreateButton({
+    Name = "บันทึกจุดนี้เป็นจุดตกปลา",
+    Callback = function()
+        local root = getRoot()
+        if not root then return notify("ตัวละครยังไม่พร้อม", "Warning", 2) end
+        local p = root.Position
+        if WATER_AVOID and isWaterPos(p) then
+            return notify("คุณยืนอยู่ในน้ำ — ขึ้นมาบนฝั่งก่อน", "Warning", 4)
+        end
+        local n = #CUSTOM_SPOTS + 1
+        local def = {
+            Name = string.format("จุดของฉัน #%d (%.0f, %.0f, %.0f)", n, p.X, p.Y, p.Z),
+            Label = "จุดของฉัน #" .. n,
+            Pos = p,
+        }
+        CUSTOM_SPOTS[#CUSTOM_SPOTS + 1] = def
+        local btn = addPoint(def, true)
+        log("WALK", string.format("saved spot %.1f, %.1f, %.1f", p.X, p.Y, p.Z))
+        notify(btn and "บันทึกจุดแล้ว" or "บันทึกเข้าลิสต์แล้ว (ปุ่มจะขึ้นหลังรันสคริปต์ใหม่)",
+            btn and "Success" or "Warning", 3)
+    end,
+})
+
+local function scanPoints(removeMissing)
+    local found, total, missing = 0, 0, {}
+    for _, e in ipairs(pointButtons) do
+        total = total + 1
+        local pos = resolve(e.def)
+        if pos then
+            found = found + 1
+        else
+            missing[#missing + 1] = e.def.Label or e.def.Name
+            if removeMissing then hideButton(e.btn) end
+        end
+    end
+    return found, total, missing
+end
+
+fishSpotsBox:CreateButton({
+    Name = "สแกนจุดตกปลา (เช็กเซิร์ฟเวอร์นี้)",
+    Callback = function()
+        local found, total, missing = scanPoints(false)
+        log("WALK", string.format("scan %d/%d ok", found, total))
+        if #missing == 0 then
+            notify(string.format("เจอครบทั้ง %d จุด", total), "Success", 3)
+        else
+            notify(string.format("ใช้ได้ %d/%d | ไม่พบ: %s", found, total, table.concat(missing, ", ")), "Warning", 6)
+        end
+    end,
+})
+
+fishSpotsBox:CreateButton({
+    Name = "ลบจุดตกปลาที่ไม่พบออก",
+    Callback = function()
+        local found, total, missing = scanPoints(true)
+        if #missing == 0 then
+            notify("ไม่มีจุดที่ต้องลบ", "Success", 2)
+        else
+            notify(string.format("ซ่อนแล้ว %d จุด: %s", #missing, table.concat(missing, ", ")), "Success", 5)
+        end
+        log("WALK", string.format("hide %d/%d", #missing, total))
+    end,
+})
+
+--==================================================
+-- WALK (right) : town / shops
+--==================================================
+
+local TownBox = WalkTab:AddRightGroupbox({ Name = "ร้านค้า / ในเมือง", Icon = "home" })
+
+local POINTS = {
+    { Name = "ตลาดปลา",        Label = "ตลาดปลา",        Path = "Town.Dressing.Market" },
+    { Name = "ร้านขายปลา",      Label = "ร้านขายปลา",      Path = "Town.Island.FishShop" },
+    { Name = "ร้านก๋วยเตี๋ยว",  Label = "ร้านก๋วยเตี๋ยว",  Path = "Town.Dressing.TownPiers.NoodleLanding" },
+    { Name = "ร้านกาแฟ",       Label = "ร้านกาแฟ",       Path = "Town.Dressing.RoadStops.CoffeeShop" },
+    { Name = "ลานกลางเกาะ",     Label = "ลานกลางเกาะ",     Path = "Town.Island.PlazaFloor" },
+    { Name = "อู่ต่อเรือ",       Label = "อู่ต่อเรือ",       Path = "Town.Dressing.BoatYard" },
+    { Name = "หอภารกิจ",        Label = "หอภารกิจ",        Path = "Town.Dressing.QuestHall" },
+    { Name = "ร้านสัตว์เลี้ยง",  Label = "ร้านสัตว์เลี้ยง",  Attr = "PetShopAt", Path = "Town.Dressing.PetShop" },
+    { Name = "งานโชว์ปลา",      Label = "งานโชว์ปลา",      Attr = "FishShowCF", Path = "Town.Dressing.FishShow" },
+    { Name = "ร้านตู้ปลา",       Label = "ร้านตู้ปลา",       Path = "Town.Dressing.AquaShop" },
+    { Name = "โชว์รูม",         Label = "โชว์รูม",         Path = "Town.Dressing.Showroom" },
+    { Name = "อู่แต่งรถ",       Label = "อู่แต่งรถ",       Path = "Town.Dressing.TuningGarage" },
+    { Name = "โรงตีเหล็ก",       Label = "โรงตีเหล็ก",       Path = "Town.Dressing.Forge" },
+    { Name = "วัด",             Label = "วัด",             Path = "Town.Dressing.Temple" },
+    { Name = "โรงสีเก่า",        Label = "โรงสีเก่า",        Path = "Town.Dressing.OldMill" },
+    { Name = "สถานีตำรวจ",      Label = "สถานีตำรวจ",      Path = "Town.Dressing.PoliceStation" },
+    { Name = "ลานผลผลิต",       Label = "ลานผลผลิต",       Path = "Town.Dressing.ProduceYard" },
+}
+addPointsTo(TownBox, POINTS, false)
+
+--==================================================
+-- BOAT TAB (เบิกเรือ / เก็บเรือ / ขึ้นขับ)
+--==================================================
+;(function()
+local R_Garage = Remotes and Remotes:FindFirstChild("Garage")
+local BoatStrings = nil
+pcall(function() BoatStrings = require(RS:WaitForChild("Shared"):WaitForChild("Strings")) end)
+
+local BOAT_FALLBACK_NAMES = {
+    rowboat = "เรือแจว",
+    longtail = "เรือหางยาวท้องแบน",
+    kolae = "เรือกอและ",
+}
+
+local function getBoatThaiName(id)
+    if BoatStrings and type(BoatStrings.get) == "function" then
+        local ok, n = pcall(BoatStrings.get, "th", "item.boat." .. tostring(id))
+        if ok and type(n) == "string" and n ~= "" and n ~= ("item.boat." .. tostring(id)) then
+            return n
+        end
+    end
+    return BOAT_FALLBACK_NAMES[id] or tostring(id)
+end
+
+local function getOwnedSet(attrName)
+    local out = {}
+    local raw = lp:GetAttribute(attrName)
+    if type(raw) == "string" and raw ~= "" then
+        for token in string.gmatch(raw, "[^,%s;]+") do
+            out[token] = true
+        end
+    end
+    return out
+end
+
+local function findMyBoatModel()
+    local boats = workspace:FindFirstChild("Boats")
+    if not boats then return nil end
+    local b = boats:FindFirstChild("Boat_" .. tostring(lp.UserId))
+    if b and b:IsA("Model") then return b end
+    return findOwned("Boats")
+end
+
+local function sitInMyBoat(waitSec)
+    local tEnd = os.clock() + (waitSec or 2.5)
+    local boat = findMyBoatModel()
+    while not boat and os.clock() < tEnd do
+        task.wait(0.15)
+        boat = findMyBoatModel()
+    end
+    if not boat then
+        notify("ยังไม่พบเรือในน้ำ — ลองกดเบิกเรือก่อน", "Warning", 3)
+        return false
+    end
+    local seat = boat:FindFirstChild("DriverSeat", true) or boat:FindFirstChildWhichIsA("VehicleSeat", true) or boat:FindFirstChildWhichIsA("Seat", true)
+    local hum, root = getHum(), getRoot()
+    if not (seat and hum and root) then
+        notify("ไม่พบเบาะคนขับเรือ", "Warning", 2.5)
+        return false
+    end
+    if (root.Position - seat.Position).Magnitude > 14 then
+        pcall(function() root.CFrame = seat.CFrame + Vector3.new(0, 3, 0) end)
+        task.wait(0.2)
+    end
+    local prompt = seat:FindFirstChildOfClass("ProximityPrompt")
+    if prompt and type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, prompt)
+        task.wait(0.25)
+    end
+    if hum.SeatPart ~= seat then
+        pcall(function() seat:Sit(hum) end)
+        task.wait(0.2)
+    end
+    if hum.SeatPart == seat then
+        notify("ขึ้นขับเรือแล้ว!", "Success", 2)
+        return true
+    end
+    notify("พาไปใกล้เรือแล้ว (กดนั่งเบาะคนขับได้เลย)", "Warning", 2.5)
+    return false
+end
+
+local function spawnBoatById(boatId, autoBoard)
+    if not R_Garage then
+        notify("ไม่พบ Garage Remote ของเกม", "Error", 3)
+        return
+    end
+    local label = getBoatThaiName(boatId)
+    local ok = pcall(R_Garage.FireServer, R_Garage, "boat", boatId)
+    if ok then
+        notify("ส่งคำสั่งเบิก " .. label .. " แล้ว", "Success", 2.5)
+        if autoBoard then
+            task.spawn(function()
+                task.wait(0.45)
+                sitInMyBoat(3.5)
+            end)
+        end
+    else
+        notify("เบิกเรือไม่สำเร็จ", "Error", 3)
+    end
+end
+
+local function storeBoat()
+    if not R_Garage then
+        notify("ไม่พบ Garage Remote ของเกม", "Error", 3)
+        return
+    end
+    pcall(R_Garage.FireServer, R_Garage, "boatAway")
+    notify("เก็บเรือเข้าอู่แล้ว", "Success", 2.5)
+end
+
+local boatOrder = (FC and type(FC.BoatOrder) == "table" and #FC.BoatOrder > 0) and FC.BoatOrder or { "rowboat", "longtail", "kolae" }
+local ownedBoats = getOwnedSet("Boats")
+local boatLabels, boatLabelToId = {}, {}
+local selectedBoatId = boatOrder[1]
+for _, id in ipairs(boatOrder) do
+    local tag = ownedBoats[id] and " [มีแล้ว]" or ""
+    local lbl = getBoatThaiName(id) .. " (" .. id .. ")" .. tag
+    boatLabels[#boatLabels + 1] = lbl
+    boatLabelToId[lbl] = id
+    if ownedBoats[id] then
+        selectedBoatId = id
+    end
+end
+local defaultBoatLabel = boatLabels[1]
+for _, lbl in ipairs(boatLabels) do
+    if boatLabelToId[lbl] == selectedBoatId then
+        defaultBoatLabel = lbl
+        break
+    end
+end
+
+local BoatLeft = BoatTab:AddLeftGroupbox({ Name = "เบิกเรือ / เก็บเรือ", Icon = "map" })
+local BoatRight = BoatTab:AddRightGroupbox({ Name = "จัดการเรือ & รถ", Icon = "shield" })
+
+local okBoatDd = false
+for _, cur in ipairs({ { defaultBoatLabel }, defaultBoatLabel }) do
+    okBoatDd = pcall(function()
+        BoatLeft:CreateDropdown({
+            Name = "เลือกเรือที่จะเบิก",
+            Options = boatLabels,
+            CurrentOption = cur,
+            MultipleOptions = false,
+            Flag = "BoatChoice",
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                local id = boatLabelToId[tostring(v)]
+                if id then selectedBoatId = id end
+            end,
+        })
+    end)
+    if okBoatDd then break end
+end
+if not okBoatDd then
+    makeCycle(BoatLeft, "เลือกเรือที่จะเบิก", boatLabels, 1, function(v)
+        local id = boatLabelToId[tostring(v)]
+        if id then selectedBoatId = id end
+    end)
+end
+
+BoatLeft:CreateButton({
+    Name = "เบิกเรือที่เลือก",
+    Callback = function() spawnBoatById(selectedBoatId, false) end,
+})
+
+BoatLeft:CreateButton({
+    Name = "เบิกเรือที่เลือก + ขึ้นขับทันที",
+    Callback = function() spawnBoatById(selectedBoatId, true) end,
+})
+
+BoatLeft:CreateButton({
+    Name = "เก็บเรือ (Store Boat)",
+    Callback = storeBoat,
+})
+
+for _, id in ipairs(boatOrder) do
+    local bid = id
+    local bname = getBoatThaiName(bid)
+    BoatLeft:CreateButton({
+        Name = "เบิกด่วน: " .. bname,
+        Callback = function() spawnBoatById(bid, false) end,
+    })
+end
+
+local lblBoatStatus = nil
+pcall(function()
+    lblBoatStatus = BoatRight:CreateLabel("เรือที่มี: กำลังโหลด...")
+end)
+
+task.spawn(function()
+    while scriptAlive do
+        pcall(function()
+            if lblBoatStatus and type(lblBoatStatus.Set) == "function" then
+                local own = getOwnedSet("Boats")
+                local names = {}
+                for _, id in ipairs(boatOrder) do
+                    if own[id] then names[#names + 1] = getBoatThaiName(id) end
+                end
+                local spawned = findMyBoatModel() ~= nil
+                local boxCount = tonumber(lp:GetAttribute("BoatBox")) or 0
+                lblBoatStatus:Set(string.format("เรือที่มี: %s | ในน้ำ: %s | กล่องปลา: %d",
+                    #names > 0 and table.concat(names, ", ") or "ไม่มี",
+                    spawned and "เบิกแล้ว" or "ยังไม่เบิก",
+                    boxCount))
+            end
+        end)
+        task.wait(1.2)
+    end
+end)
+
+BoatRight:CreateButton({
+    Name = "ขึ้นนั่งเบาะคนขับเรือ",
+    Callback = function() task.spawn(sitInMyBoat, 1.0) end,
+})
+
+BoatRight:CreateButton({
+    Name = "วาปไปบนเรือของฉัน",
+    Callback = function()
+        local b = findMyBoatModel()
+        local root = getRoot()
+        if not (b and root) then
+            return notify("ยังไม่พบเรือในน้ำ — กดเบิกเรือก่อน", "Warning", 3)
+        end
+        local seat = b:FindFirstChild("DriverSeat", true) or b.PrimaryPart or b:FindFirstChildWhichIsA("BasePart")
+        if seat then
+            pcall(function() root.CFrame = seat.CFrame + Vector3.new(0, 4, 0) end)
+            notify("วาปมาที่เรือแล้ว", "Success", 2)
+        end
+    end,
+})
+
+BoatRight:CreateButton({
+    Name = "เดินไปที่เรือของฉัน",
+    Callback = function() goTo({ Label = "เรือของฉัน", Name = "เรือของฉัน", Owned = "Boats" }) end,
+})
+
+BoatRight:CreateButton({
+    Name = "เบิกรถ / มอเตอร์ไซค์ที่มี",
+    Callback = function()
+        if not R_Garage then return notify("ไม่พบ Garage Remote", "Error", 3) end
+        local pick = lp:GetAttribute("MotoPick")
+        if type(pick) ~= "string" or pick == "" then
+            local ownM = getOwnedSet("Motos")
+            local mOrder = (FC and FC.MotoOrder) or { "sport", "classic", "tuktuk", "atv", "pickup", "crewcab", "bigfoot" }
+            for _, mid in ipairs(mOrder) do
+                if ownM[mid] then pick = mid end
+            end
+        end
+        if type(pick) == "string" and pick ~= "" then
+            pcall(R_Garage.FireServer, R_Garage, "moto", pick)
+            notify("เบิกรถ (" .. pick .. ") แล้ว", "Success", 2.5)
+        else
+            notify("ยังไม่พบรถ/มอเตอร์ไซค์ที่เป็นเจ้าของ", "Warning", 3)
+        end
+    end,
+})
+
+BoatRight:CreateButton({
+    Name = "เก็บรถ / มอเตอร์ไซค์",
+    Callback = function()
+        if not R_Garage then return end
+        pcall(R_Garage.FireServer, R_Garage, "motoAway")
+        notify("เก็บรถแล้ว", "Success", 2)
+    end,
+})
+end)()
+
+--==================================================
+-- SELL TAB (นั่งเรือ -> วาปมาจุดจอด -> ลงเรือเดินไปขายปลา)
+--==================================================
+;(function()
+local R_Garage = Remotes and Remotes:FindFirstChild("Garage")
+local SELL_SPOT_FILE = "SupportS_RiverHunter_SellSpot.json"
+local sellBoatPos = Vector3.new(-36.8, 0.5, 60.4) -- จุดจอดเรือใกล้ร้านขายปลา
+local sellCounterFallback = Vector3.new(-18.0, 6.5, 10.3)
+local autoReturnAfterSell = true
+local autoSellEnabled = false
+local sellFishThreshold = 20
+local autoSpawnBoatForSell = true
+local sellingBusy = false
+local sellCancelToken = 0
+local lastAutoSellAt = 0
+local lastBucketCap = 80
+
+local function getBucketInfo()
+    local n = tonumber(lp:GetAttribute("BucketN"))
+    local cap = lastBucketCap
+    pcall(function()
+        local ui = lp:FindFirstChild("PlayerGui") and lp.PlayerGui:FindFirstChild("FishingUI")
+        local slot2 = ui and ui:FindFirstChild("Hotbar") and ui.Hotbar:FindFirstChild("Slot2")
+        local lbl = slot2 and slot2:FindFirstChildOfClass("TextLabel")
+        if lbl and type(lbl.Text) == "string" then
+            local a, b = string.match(lbl.Text, "(%d+)%s*/%s*(%d+)")
+            if a and b then
+                if n == nil then n = tonumber(a) end
+                cap = tonumber(b) or cap
+                lastBucketCap = cap
+            end
+        end
+    end)
+    return n or 0, cap or 80
+end
+
+do
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local okE, ex = pcall(isfile, SELL_SPOT_FILE)
+        if okE and ex then
+            local okR, raw = pcall(readfile, SELL_SPOT_FILE)
+            local okD, d = okR and pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end) or false, nil
+            if okD and type(d) == "table" and tonumber(d.x) and tonumber(d.z) then
+                sellBoatPos = Vector3.new(tonumber(d.x), tonumber(d.y) or 0.5, tonumber(d.z))
+            end
+        end
+    end
+end
+
+local function saveSellBoatPos(pos)
+    if type(writefile) ~= "function" then return end
+    pcall(function()
+        writefile(SELL_SPOT_FILE, game:GetService("HttpService"):JSONEncode({ x = pos.X, y = pos.Y, z = pos.Z }))
+    end)
+end
+
+local function findAllBoatDriveStates(boat)
+    local out = {}
+    if not boat then return out end
+    if type(filtergc) == "function" then
+        local ok, res = pcall(filtergc, "table", { Keys = { "model", "hull", "st", "towSpin" } })
+        if ok and type(res) == "table" then
+            for i = 1, #res do
+                local t = res[i]
+                if type(t) == "table" and t.model == boat and type(t.st) == "table" then
+                    out[#out + 1] = t
+                end
+            end
+        end
+    elseif type(getgc) == "function" then
+        for _, t in ipairs(getgc(true)) do
+            if type(t) == "table" and rawget(t, "model") == boat and type(rawget(t, "st")) == "table" and rawget(t, "towSpin") ~= nil then
+                out[#out + 1] = t
+            end
+        end
+    end
+    return out
+end
+
+local function zeroBoatVel(boat)
+    if not boat then return end
+    for _, p in ipairs(boat:GetDescendants()) do
+        if p:IsA("BasePart") then
+            pcall(function()
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+    end
+end
+
+local function waitForBoatReadyToWarp(boat, timeoutSec)
+    local tEnd = os.clock() + (timeoutSec or 4.5)
+    local hull = boat and (boat.PrimaryPart or boat:FindFirstChild("Hull"))
+    while os.clock() < tEnd do
+        local list = findAllBoatDriveStates(boat)
+        local unanchored = (not hull) or (hull.Anchored == false)
+        if unanchored and #list > 0 then
+            return list
+        end
+        task.wait(0.08)
+    end
+    return findAllBoatDriveStates(boat)
+end
+
+local function warpBoatToPos(boat, targetPos, yaw, myTok)
+    if not (boat and targetPos) then return false end
+    -- รอให้เซิร์ฟเวอร์ปลดล็อก hull.Anchored = false ก่อน ไม่งั้น BoatClient จะดึงกลับ ParkedAt!
+    local list = waitForBoatReadyToWarp(boat, 4.5)
+    local hull = boat.PrimaryPart or boat:FindFirstChild("Hull")
+    local tEnd = os.clock() + 3.0
+    while os.clock() < tEnd do
+        if myTok and sellCancelToken ~= myTok then return false end
+        list = findAllBoatDriveStates(boat)
+        if #list > 0 then
+            for _, drv in ipairs(list) do
+                if type(drv.st) == "table" then
+                    drv.st.x = targetPos.X
+                    drv.st.z = targetPos.Z
+                    drv.st.vx = 0
+                    drv.st.vz = 0
+                    drv.st.spin = 0
+                    if type(yaw) == "number" then drv.st.yaw = yaw end
+                end
+            end
+        else
+            zeroBoatVel(boat)
+            pcall(function() boat:PivotTo(CFrame.new(targetPos)) end)
+            zeroBoatVel(boat)
+        end
+        task.wait(0.15)
+        local curP = boat:GetPivot().Position
+        local unanchored = (not hull) or (hull.Anchored == false)
+        if unanchored and flatDist(curP, targetPos) <= 10 then
+            task.wait(0.15)
+            if flatDist(boat:GetPivot().Position, targetPos) <= 12 then
+                return true
+            end
+        end
+    end
+    return flatDist(boat:GetPivot().Position, targetPos) <= 14
+end
+
+local function findMyBoat()
+    local boats = workspace:FindFirstChild("Boats")
+    if not boats then return nil end
+    local b = boats:FindFirstChild("Boat_" .. tostring(lp.UserId))
+    if b and b:IsA("Model") then return b end
+    return findOwned("Boats")
+end
+
+local function pickOwnedBoatId()
+    local raw = lp:GetAttribute("Boats")
+    local own = {}
+    if type(raw) == "string" and raw ~= "" then
+        for tok in string.gmatch(raw, "[^,%s;]+") do own[tok] = true end
+    end
+    local order = (FC and type(FC.BoatOrder) == "table" and #FC.BoatOrder > 0) and FC.BoatOrder or { "rowboat", "longtail", "kolae" }
+    local best = order[1]
+    for _, id in ipairs(order) do
+        if own[id] then best = id end
+    end
+    return best
+end
+
+local function findSellCounterPrompt()
+    local town = workspace:FindFirstChild("Town")
+    local island = town and town:FindFirstChild("Island")
+    local shop = island and island:FindFirstChild("FishShop")
+    if shop then
+        -- วนหา ProximityPrompt ขายปลาจริง ๆ (เพราะใน FishShop มี Part ชื่อ Counter หลายอัน)
+        for _, d in ipairs(shop:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                local act = tostring(d.ActionText or "")
+                local obj = tostring(d.ObjectText or "")
+                local par = d.Parent
+                local grand = par and par.Parent
+                local isCounterPrompt = (grand and grand.Name == "Counter")
+                    or string.find(act, "ขายปลา", 1, true)
+                    or string.find(obj, "รับซื้อปลา", 1, true)
+                    or string.find(string.lower(act), "sell", 1, true)
+                if isCounterPrompt then
+                    local pos = (par and par:IsA("BasePart") and par.Position)
+                        or (par and par:IsA("Attachment") and par.WorldPosition)
+                        or sellCounterFallback
+                    return d, pos
+                end
+            end
+        end
+    end
+    return nil, sellCounterFallback
+end
+
+local function ensureSeatedInBoat(myTok)
+    local boat = findMyBoat()
+    if not boat and autoSpawnBoatForSell and R_Garage then
+        local bid = pickOwnedBoatId()
+        notify("กำลังเบิกเรือ (" .. tostring(bid) .. ")...", "Success", 2)
+        pcall(R_Garage.FireServer, R_Garage, "boat", bid)
+        local tEnd = os.clock() + 4.0
+        while not boat and os.clock() < tEnd and sellCancelToken == myTok do
+            task.wait(0.15)
+            boat = findMyBoat()
+        end
+    end
+    if not boat then
+        notify("ไม่พบเรือของคุณ — กรุณาเบิกเรือก่อน", "Warning", 3)
+        return nil, nil
+    end
+
+    local seat = boat:FindFirstChild("DriverSeat", true) or boat:FindFirstChildWhichIsA("VehicleSeat", true) or boat:FindFirstChildWhichIsA("Seat", true)
+    local hum, root = getHum(), getRoot()
+    if not (seat and hum and root) then
+        notify("ไม่พบเบาะคนขับเรือ", "Warning", 3)
+        return nil, nil
+    end
+
+    if hum.SeatPart ~= seat then
+        if (root.Position - seat.Position).Magnitude > 14 then
+            pcall(function() root.CFrame = seat.CFrame + Vector3.new(0, 3, 0) end)
+            task.wait(0.25)
+        end
+        local prompt = seat:FindFirstChildOfClass("ProximityPrompt")
+        if prompt and type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, prompt)
+            task.wait(0.3)
+        end
+        if hum.SeatPart ~= seat then
+            pcall(function() seat:Sit(hum) end)
+            task.wait(0.35)
+        end
+    end
+    return boat, seat
+end
+
+local function walkSyncTo(goalPos, stopDist, maxSec, myTok)
+    local hum, root = getHum(), getRoot()
+    if not (hum and root) then return false end
+    local origSpd = hum.WalkSpeed
+    hum.WalkSpeed = math.max(WalkSpeed, 24)
+
+    local deadline = os.clock() + (maxSec or 18)
+    local arrived = false
+
+    while os.clock() < deadline and sellCancelToken == myTok and scriptAlive do
+        hum, root = getHum(), getRoot()
+        if not (hum and root) or hum.Health <= 0 then break end
+        if flatDist(root.Position, goalPos) <= (stopDist or 7) then
+            arrived = true
+            break
+        end
+
+        local path = PathfindingService:CreatePath({
+            AgentRadius = 2,
+            AgentHeight = 5,
+            AgentCanJump = true,
+            AgentCanClimb = true,
+        })
+        local okP = pcall(function() path:ComputeAsync(root.Position, goalPos) end)
+        local wps = (okP and path.Status == Enum.PathStatus.Success) and path:GetWaypoints() or { { Position = goalPos, Action = Enum.PathWaypointAction.Walk } }
+
+        for _, wp in ipairs(wps) do
+            if sellCancelToken ~= myTok or os.clock() >= deadline then break end
+            hum, root = getHum(), getRoot()
+            if not (hum and root) then break end
+            if flatDist(root.Position, goalPos) <= (stopDist or 7) then
+                arrived = true
+                break
+            end
+            if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            hum:MoveTo(wp.Position)
+            local stepEnd = os.clock() + 3.0
+            local lastP, stuckT = root.Position, os.clock()
+            while os.clock() < stepEnd and sellCancelToken == myTok and os.clock() < deadline do
+                task.wait(0.1)
+                root = getRoot()
+                if not root then break end
+                if flatDist(root.Position, wp.Position) <= 4 or flatDist(root.Position, goalPos) <= (stopDist or 7) then
+                    break
+                end
+                if (root.Position - lastP).Magnitude > 1.2 then
+                    lastP, stuckT = root.Position, os.clock()
+                elseif os.clock() - stuckT > 0.7 then
+                    hum.Jump = true
+                    stuckT = os.clock()
+                end
+            end
+        end
+        if arrived then break end
+        task.wait(0.15)
+    end
+
+    local h, r = getHum(), getRoot()
+    if h then
+        h.WalkSpeed = origSpd
+        if r then pcall(function() h:MoveTo(r.Position) end) end
+    end
+    return arrived
+end
+
+local lblSellStatus = nil
+local lblBucketInfo = nil
+local currentSellStatus = "พร้อมใช้งาน"
+local function setSellStatus(msg)
+    currentSellStatus = tostring(msg)
+    pcall(function()
+        if lblSellStatus and type(lblSellStatus.Set) == "function" then
+            lblSellStatus:Set("สถานะขายปลา: " .. currentSellStatus)
+        end
+    end)
+end
+
+local function pressSellPromptE(prompt, counterPos)
+    pcall(function()
+        game:GetService("ProximityPromptService").Enabled = true
+    end)
+    if prompt then
+        pcall(function() prompt.Enabled = true end)
+    end
+    -- หันกล้องไปหาเคาน์เตอร์ (ใช้ทิศจากตัวละคร -> เคาน์เตอร์ รองรับทั้งด้านหลังและด้านหน้า)
+    local cam = workspace.CurrentCamera
+    local root = getRoot()
+    if cam and root and counterPos then
+        pcall(function()
+            local away = Vector3.new(root.Position.X - counterPos.X, 0, root.Position.Z - counterPos.Z)
+            if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) else away = away.Unit end
+            local camOrigin = root.Position + away * 5.0 + Vector3.new(0, 3.2, 0)
+            cam.CFrame = CFrame.lookAt(camOrigin, counterPos)
+        end)
+        task.wait(0.12)
+    end
+    -- 1) Native Roblox ProximityPrompt API (แบบเดียวกับ PromptStyle ของเกม)
+    if prompt then
+        pcall(function()
+            prompt:InputHoldBegin()
+            task.wait(0.08)
+            prompt:InputHoldEnd()
+        end)
+    end
+    -- 2) Executor fireproximityprompt
+    if prompt and type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, prompt)
+    end
+    -- 3) กดปุ่ม E จริงผ่าน VirtualInputManager
+    pcall(function()
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.08)
+        vim:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end)
+end
+
+local function isSellUiOpen()
+    local pg = lp:FindFirstChild("PlayerGui")
+    local safe = pg and pg:FindFirstChild("SafeUI")
+    return safe ~= nil and safe:IsA("ScreenGui") and safe.Enabled == true
+end
+
+local function closeSellUi()
+    pcall(function()
+        local pg = lp:FindFirstChild("PlayerGui")
+        local safe = pg and pg:FindFirstChild("SafeUI")
+        if safe and safe:IsA("ScreenGui") then
+            safe.Enabled = false
+        end
+    end)
+end
+
+local function runBoatWarpAndSell(resumeBotAfter)
+    if sellingBusy then
+        notify("กำลังขายปลาอยู่แล้ว...", "Warning", 2)
+        return
+    end
+    sellingBusy = true
+    sellCancelToken = sellCancelToken + 1
+    local myTok = sellCancelToken
+
+    local wasRunning = running
+    local wasLureMode = LURE_MODE
+    local shouldResumeFishing = (resumeBotAfter == true) or wasRunning or wasLureMode
+
+    -- หยุดตกปลา / ตีเหยื่อปลอม และยกเลิกสายเบ็ดก่อนออกเรือขายปลา
+    if LURE_MODE then
+        LURE_MODE = false
+        if lureToggle then lureToggle.set(false, true) end
+    end
+    if wasRunning then
+        stopBot()
+        if autoToggle then autoToggle.set(false, true) end
+    end
+    local phNow = phase()
+    if phNow == "lure" or phNow == "wait" then
+        sendInput("cancel")
+        task.wait(0.45)
+    end
+    -- เก็บเบ็ดก่อนขึ้น/ขับเรือ เพื่อไม่ให้ BoatClient ล็อกการขยับเรือ
+    local hInit = getHum()
+    if hInit then pcall(function() hInit:UnequipTools() end) end
+    task.wait(0.25)
+
+    task.spawn(function()
+        local okRun, errRun = pcall(function()
+            -- จำตำแหน่งและทิศทางเดิมทั้งหมดก่อนออกเรือขายปลา (กันหันผิดทิศไปตกขึ้นฝั่งตอนกลับมา)
+            local prevLockedDir = lockedDir
+            local prevHomeDir = homeDir
+            local prevHomePos = homePos
+            local prevCamCF = workspace.CurrentCamera and workspace.CurrentCamera.CFrame or nil
+            local wasInBoat = (lp:GetAttribute("InBoat") == true) or (getHum() and getHum().SeatPart ~= nil)
+            local prevBoat = findMyBoat()
+            local prevBoatCF = prevBoat and prevBoat:GetPivot() or nil
+            local prevBoatPos = prevBoatCF and Vector3.new(prevBoatCF.Position.X, 0.5, prevBoatCF.Position.Z) or nil
+            local prevBoatYaw = nil
+            if prevBoat then
+                local drvsPrev = findAllBoatDriveStates(prevBoat)
+                if drvsPrev[1] and type(drvsPrev[1].st) == "table" and type(drvsPrev[1].st.yaw) == "number" then
+                    prevBoatYaw = drvsPrev[1].st.yaw
+                end
+            end
+            if prevBoatYaw == nil and prevBoatCF then
+                local _, ry = prevBoatCF:ToEulerAnglesYXZ()
+                prevBoatYaw = ry
+            end
+            local prevRoot = getRoot()
+            local prevPlayerCF = prevRoot and prevRoot.CFrame or nil
+            if not prevLockedDir and prevRoot then
+                local lv = prevRoot.CFrame.LookVector
+                local flat = Vector3.new(lv.X, 0, lv.Z)
+                if flat.Magnitude > 0.01 then prevLockedDir = flat.Unit end
+            end
+            local returnBoatTarget = prevBoatPos or (prevPlayerCF and Vector3.new(prevPlayerCF.Position.X, 0.5, prevPlayerCF.Position.Z)) or nil
+
+            -- 1) นั่งเรือ
+            setSellStatus("กำลังขึ้นนั่งเรือ...")
+            local boat, seat = ensureSeatedInBoat(myTok)
+            if not boat or sellCancelToken ~= myTok then return end
+            -- ถ้าเพิ่งเบิกเรือใหม่ ให้ใช้ตำแหน่งเดิมของตัวละคร/เรือเป็นจุดกลับ
+            if not returnBoatTarget then
+                local bNow = boat:GetPivot().Position
+                returnBoatTarget = Vector3.new(bNow.X, 0.5, bNow.Z)
+            end
+
+            -- 2) วาปเรือมาจุดจอดใกล้ร้านขายปลา (รอ hull ปลดล็อกแล้ววาปจนถึงจริงก่อนลงเรือ)
+            setSellStatus("กำลังวาปเรือมาจุดจอดขายปลา...")
+            local warpedIn = warpBoatToPos(boat, sellBoatPos, nil, myTok)
+            if sellCancelToken ~= myTok then return end
+            if not warpedIn then
+                setSellStatus("วาปเรือไม่สำเร็จ — ยกเลิกก่อนลงเรือ")
+                notify("วาปเรือมาจุดจอดไม่สำเร็จ (ลองกดใหม่อีกครั้ง)", "Warning", 3)
+                return
+            end
+            task.wait(0.25)
+
+            -- 3) ลงจากเรือ
+            setSellStatus("กำลังลงจากเรือ...")
+            local hum = getHum()
+            if hum and hum.SeatPart then
+                hum.Sit = false
+                hum.Jump = true
+                task.wait(0.55)
+            end
+            pcall(function() game:GetService("ProximityPromptService").Enabled = true end)
+            if sellCancelToken ~= myTok then return end
+
+            -- 4) เดินขึ้นฝั่งจากทางด้านหลังร้าน (เส้นทางลาดซ้าย ไม่ติดป้ายไม้ ไม่วาปตัวละคร เพื่อไม่ให้เซิร์ฟเวอร์แจ้งว่าอยู่ไกล)
+            local prompt, counterPos = findSellCounterPrompt()
+            local backStandPos = Vector3.new(counterPos.X, 4.6, counterPos.Z + 5.0) -- (-18, 4.6, 15.3) ด้านหลังเคาน์เตอร์รับซื้อปลา
+            setSellStatus("กำลังเดินขึ้นฝั่งไปหลังเคาน์เตอร์ขายปลา...")
+            notify("ลงเรือแล้ว กำลังเดินไปขายปลา...", "Success", 2)
+
+            local r0 = getRoot()
+            if r0 and r0.Position.Z > 30 and r0.Position.X < 5 then
+                -- เดินขึ้นชายหาดลาดฝั่งซ้าย (-36, 25) -> ขอบพื้นร้าน (-28, 16) -> หลังเคาน์เตอร์ (-18, 15.3)
+                walkSyncTo(Vector3.new(-36, 2.5, 25), 6, 10, myTok)
+                if sellCancelToken ~= myTok then return end
+                walkSyncTo(Vector3.new(-28, 4.6, 16), 5, 6, myTok)
+                if sellCancelToken ~= myTok then return end
+            end
+            walkSyncTo(backStandPos, 4.5, 8, myTok)
+            if sellCancelToken ~= myTok then return end
+            task.wait(0.35) -- รอตำแหน่งเดินซิงก์ถึงเซิร์ฟเวอร์
+
+            -- 5) กด E เปิดหน้าร้านรับซื้อปลา + ขายปลาทั้งหมดในถัง (ตรวจจับ sellOpen + shop.sold จากเซิร์ฟเวอร์จริง)
+            setSellStatus("กำลังกด E และขายปลาในถัง...")
+            local beforeN = getBucketInfo()
+            local sellOpened = false
+            local soldConfirmed = false
+            local stateWatch = nil
+            if R_State then
+                stateWatch = R_State.OnClientEvent:Connect(function(evName, evData)
+                    if evName == "sellOpen" then
+                        sellOpened = true
+                    elseif evName == "shop" and type(evData) == "table" and evData.k == "shop.sold" then
+                        soldConfirmed = true
+                    end
+                end)
+            end
+
+            for attempt = 1, 5 do
+                if sellCancelToken ~= myTok then break end
+                local rNow = getRoot()
+                if rNow and flatDist(rNow.Position, counterPos) > 9.5 then
+                    walkSyncTo(backStandPos, 4, 5, myTok)
+                    task.wait(0.25)
+                end
+
+                sellOpened = isSellUiOpen()
+                pressSellPromptE(prompt, counterPos)
+
+                -- รอเซิร์ฟเวอร์ส่ง sellOpen (เปิดหน้าต่างขายปลา) สูงสุด 0.8 วิ
+                local tWait = os.clock() + 0.8
+                while os.clock() < tWait and not sellOpened and not isSellUiOpen() do
+                    task.wait(0.05)
+                end
+
+                -- ยิงคำสั่งขายปลาทั้งหมดในถัง
+                if R_Input then
+                    pcall(R_Input.FireServer, R_Input, "sell", { all = true })
+                end
+
+                -- รอจำนวนปลาในถังลดลง หรือเซิร์ฟเวอร์ยืนยัน shop.sold
+                local tSold = os.clock() + 0.9
+                while os.clock() < tSold do
+                    local curN = getBucketInfo()
+                    if soldConfirmed or curN < beforeN or curN == 0 then
+                        break
+                    end
+                    task.wait(0.08)
+                end
+
+                local afterN = getBucketInfo()
+                if soldConfirmed or afterN < beforeN or afterN == 0 then
+                    break
+                end
+
+                -- ถ้ารอบแรกยังไม่ติด ลองขยับเดินเข้าชิดเคาน์เตอร์อีกนิด (-18, 4.6, 13.8)
+                if attempt == 2 then
+                    walkSyncTo(Vector3.new(counterPos.X, 4.6, counterPos.Z + 3.2), 3, 3.5, myTok)
+                    task.wait(0.25)
+                end
+            end
+
+            if stateWatch then pcall(function() stateWatch:Disconnect() end) end
+            closeSellUi()
+
+            local leftN = getBucketInfo()
+            if soldConfirmed or leftN == 0 or leftN < beforeN then
+                setSellStatus("ขายปลาเรียบร้อย! (เหลือ " .. tostring(leftN) .. " ตัว)")
+                notify("ขายปลาในถังเรียบร้อยแล้ว! (เหลือ " .. tostring(leftN) .. " ตัว)", "Success", 3)
+            else
+                setSellStatus("ขายไม่หมด (เหลือ " .. tostring(leftN) .. " ตัว — อาจติดดาวไว้)")
+                notify("เหลือปลา " .. tostring(leftN) .. " ตัว (อาจเป็นปลากดดาวไว้)", "Warning", 3)
+            end
+
+            -- 6) (ตัวเลือก) เดินกลับลงเรือแล้ววาปกลับจุดเดิม
+            if autoReturnAfterSell and returnBoatTarget and sellCancelToken == myTok then
+                setSellStatus("กำลังเดินกลับไปขึ้นเรือ...")
+                local bBack = findMyBoat()
+                if bBack then
+                    local seatBack = bBack:FindFirstChild("DriverSeat", true) or bBack.PrimaryPart
+                    if seatBack and seatBack.Position.Z > 30 then
+                        walkSyncTo(Vector3.new(-28, 4.6, 16), 5, 5, myTok)
+                        if sellCancelToken ~= myTok then return end
+                        walkSyncTo(Vector3.new(-36, 2.5, 25), 6, 5, myTok)
+                        if sellCancelToken ~= myTok then return end
+                    end
+                    if seatBack then
+                        walkSyncTo(seatBack.Position, 12, 8, myTok)
+                        if sellCancelToken ~= myTok then return end
+                    end
+                    local b2 = ensureSeatedInBoat(myTok)
+                    if b2 then
+                        setSellStatus("รอเรือปลดล็อกแล้ววาปกลับจุดเดิม...")
+                        local returned = warpBoatToPos(b2, returnBoatTarget, prevBoatYaw, myTok)
+                        if not wasInBoat and prevPlayerCF then
+                            local h2 = getHum()
+                            if h2 and h2.SeatPart then
+                                h2.Sit = false
+                                h2.Jump = true
+                                task.wait(0.5)
+                            end
+                            local r2 = getRoot()
+                            if r2 and flatDist(r2.Position, prevPlayerCF.Position) > 5 then
+                                walkSyncTo(prevPlayerCF.Position, 3.5, 10, myTok)
+                                local r3 = getRoot()
+                                if r3 and flatDist(r3.Position, prevPlayerCF.Position) > 6 then
+                                    pcall(function() r3.CFrame = prevPlayerCF + Vector3.new(0, 1.5, 0) end)
+                                end
+                            end
+                        end
+                        if returned then
+                            setSellStatus("กลับมาจุดเดิมเรียบร้อย!")
+                            notify("กลับจุดเดิมเรียบร้อย!", "Success", 2.5)
+                        else
+                            setSellStatus("วาปกลับไม่สุด ลองกดใหม่อีกครั้ง")
+                            notify("เรือยังกลับไม่ถึงจุดเดิม", "Warning", 3)
+                        end
+                    end
+                end
+            end
+
+            -- 7) กลับมาตกปลาต่ออัตโนมัติ (คืนทิศเหวี่ยงเดิม + ทิศกล้องเดิม เพื่อไม่ให้ตกขึ้นฝั่ง)
+            if shouldResumeFishing and autoReturnAfterSell and sellCancelToken == myTok then
+                task.wait(0.6)
+                -- คืนทิศล็อกและจุดเดิมก่อนเริ่มบอทใหม่
+                if prevLockedDir then lockedDir = prevLockedDir end
+                if prevHomeDir then homeDir = prevHomeDir end
+                local rResume = getRoot()
+                if wasInBoat or (getHum() and getHum().SeatPart ~= nil) then
+                    if rResume then homePos = rResume.Position end
+                elseif prevHomePos then
+                    homePos = prevHomePos
+                end
+                if prevCamCF and workspace.CurrentCamera then
+                    pcall(function() workspace.CurrentCamera.CFrame = prevCamCF end)
+                end
+                ensureRod()
+                task.wait(0.25)
+                if not wasInBoat then
+                    faceLocked()
+                end
+                if wasLureMode then
+                    LURE_MODE = true
+                    if lureToggle then lureToggle.set(true, true) end
+                end
+                startBot(true)
+                if autoToggle then autoToggle.set(true, true) end
+                setSellStatus("กลับมาตกปลาต่อแล้ว!")
+                notify("กลับมาตกปลาต่อในทิศเดิมแล้ว!", "Success", 2.5)
+            end
+        end)
+
+        if not okRun then
+            setSellStatus("ผิดพลาด: " .. tostring(errRun))
+            notify("ขายปลาผิดพลาด: " .. tostring(errRun), "Error", 4)
+        end
+        lastAutoSellAt = os.clock()
+        sellingBusy = false
+    end)
+end
+
+-- ออโต้ขายปลาตามจำนวนปลาในถัง (ถ้ากำลังสู้ปลา/ตวัดเบ็ด/ลากขึ้นฝั่ง จะรอให้จบก่อน; ถ้ารอปลากิน/ว่างอยู่ จะหยุดตกแล้ววาปไปขายทันที)
+local function checkAutoSellTrigger()
+    if not scriptAlive or not autoSellEnabled or sellingBusy then return end
+    if os.clock() - lastAutoSellAt < 8 then return end
+    local count, cap = getBucketInfo()
+    local targetN = math.min(sellFishThreshold, cap)
+    if count >= math.max(1, targetN) then
+        local ph = phase()
+        -- ห้ามขัดจังหวะตอนปลากำลังกิน/สู้ปลา/ดึงขึ้นฝั่ง แต่ถ้า idle หรือ lure/wait ให้หยุดตกแล้วไปขายเลย
+        if ph == "idle" or ph == "lure" or ph == "wait" or ph == "nil" then
+            lastAutoSellAt = os.clock()
+            notify(string.format("ปลาครบ %d/%d ตัวแล้ว! หยุดตกและเริ่มวาปไปขายปลา", count, targetN), "Success", 3)
+            runBoatWarpAndSell(running or LURE_MODE)
+        end
+    end
+end
+
+conns[#conns + 1] = lp:GetAttributeChangedSignal("BucketN"):Connect(function()
+    task.defer(checkAutoSellTrigger)
+end)
+
+task.spawn(function()
+    while scriptAlive do
+        pcall(function()
+            local count, cap = getBucketInfo()
+            if lblBucketInfo and type(lblBucketInfo.Set) == "function" then
+                lblBucketInfo:Set(string.format("ปลาในถัง: %d / %d ตัว  |  ตั้งขายที่: %d ตัว", count, cap, sellFishThreshold))
+            end
+        end)
+        checkAutoSellTrigger()
+        task.wait(1.0)
+    end
+end)
+
+local SellLeft = SellTab:AddLeftGroupbox({ Name = "ระบบขายปลาอัตโนมัติ", Icon = "shopping-bag" })
+local SellRight = SellTab:AddRightGroupbox({ Name = "ตั้งค่าจุดจอด & กลับจุดเดิม", Icon = "settings" })
+
+pcall(function()
+    lblBucketInfo = SellLeft:CreateLabel("ปลาในถัง: 0 / 80 ตัว  |  ตั้งขายที่: 20 ตัว")
+    lblSellStatus = SellLeft:CreateLabel("สถานะขายปลา: พร้อมใช้งาน")
+end)
+
+makeToggle(SellLeft, "เปิดออโต้ขายปลา (ครบจำนวนแล้วไปขาย)", autoSellEnabled, "AutoSellByCount", function(on)
+    autoSellEnabled = on
+    if on then
+        notify("เปิดออโต้ขายปลา (ขายเมื่อครบ " .. tostring(sellFishThreshold) .. " ตัว)", "Success", 2.5)
+        task.defer(checkAutoSellTrigger)
+    else
+        notify("ปิดออโต้ขายปลาแล้ว", "Success", 2)
+    end
+end)
+
+makeSlider(SellLeft, "มีปลาในถังครบกี่ตัวค่อยไปขาย", 1, 80, 1, sellFishThreshold, " ตัว", "SellFishCount",
+    { 5, 10, 20, 40, 60, 80 }, function(v)
+        sellFishThreshold = math.max(1, math.floor(v))
+    end)
+
+SellLeft:CreateButton({
+    Name = "ขายปลาตอนนี้เลย (วาป -> ขาย -> กลับ)",
+    Callback = function()
+        runBoatWarpAndSell(false)
+    end,
+})
+
+SellLeft:CreateButton({
+    Name = "ขายปลาทันที (ถ้าอยู่หน้าร้านแล้ว)",
+    Callback = function()
+        task.spawn(function()
+            local prompt, counterPos = findSellCounterPrompt()
+            pressSellPromptE(prompt, counterPos)
+            task.wait(0.35)
+            if R_Input then
+                pcall(R_Input.FireServer, R_Input, "sell", { all = true })
+                task.wait(0.4)
+                closeSellUi()
+                notify("กด E และส่งคำสั่งขายปลาทั้งหมดแล้ว!", "Success", 2.5)
+            end
+        end)
+    end,
+})
+
+SellLeft:CreateButton({
+    Name = "หยุดขั้นตอนขายปลา",
+    Callback = function()
+        sellCancelToken = sellCancelToken + 1
+        sellingBusy = false
+        cancelWalk(true)
+        setSellStatus("หยุดแล้ว")
+        notify("หยุดขั้นตอนขายปลาแล้ว", "Warning", 2)
+    end,
+})
+
+local lblSpot = nil
+pcall(function()
+    lblSpot = SellRight:CreateLabel(string.format("จุดจอดเรือ: %.1f, %.1f, %.1f", sellBoatPos.X, sellBoatPos.Y, sellBoatPos.Z))
+end)
+
+SellRight:CreateButton({
+    Name = "บันทึกจุดจอดเรือขายปลา (ตำแหน่งตอนนี้)",
+    Callback = function()
+        local b = findMyBoat()
+        local p = (b and b:GetPivot().Position) or (getRoot() and getRoot().Position)
+        if not p then
+            return notify("ไม่พบตำแหน่งปัจจุบัน", "Warning", 2)
+        end
+        sellBoatPos = Vector3.new(p.X, math.max(0.5, p.Y), p.Z)
+        saveSellBoatPos(sellBoatPos)
+        if lblSpot and type(lblSpot.Set) == "function" then
+            pcall(function() lblSpot:Set(string.format("จุดจอดเรือ: %.1f, %.1f, %.1f", sellBoatPos.X, sellBoatPos.Y, sellBoatPos.Z)) end)
+        end
+        notify(string.format("บันทึกจุดจอดเรือใหม่แล้ว (%.1f, %.1f, %.1f)", sellBoatPos.X, sellBoatPos.Y, sellBoatPos.Z), "Success", 3)
+    end,
+})
+
+makeToggle(SellRight, "เบิกเรืออัตโนมัติถ้ายังไม่ได้เบิก", autoSpawnBoatForSell, "AutoSpawnSellBoat", function(on)
+    autoSpawnBoatForSell = on
+end)
+
+makeToggle(SellRight, "ขายเสร็จขึ้นเรือวาปกลับจุดเดิม", autoReturnAfterSell, "AutoReturnAfterSellV2", function(on)
+    autoReturnAfterSell = on
+end)
+end)()
+
+--==================================================
+-- SETTINGS
+--==================================================
+
+local CONFIG_NAME = "ค่าที่บันทึกไว้"
+local FPS_BOX_NAME = "ภาพกาก & เพิ่ม FPS"
+
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local fpsConns = {}
+local autoFpsClean = false
+local disable3D = false
+
+local function applyObjectLowGfx(d)
+    if d:IsA("BasePart") and not d:IsA("Terrain") then
+        d.Material = Enum.Material.SmoothPlastic
+        d.Reflectance = 0
+        d.CastShadow = false
+        if d:IsA("MeshPart") then
+            pcall(function() d.TextureID = "" end)
+        end
+    elseif d:IsA("Decal") or d:IsA("Texture") then
+        d.Transparency = 1
+    elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+        or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+        d.Enabled = false
+    elseif d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight") then
+        d.Enabled = false
+    elseif d:IsA("SurfaceAppearance") then
+        pcall(function() d:Destroy() end)
+    end
+end
+
+local function applyPotatoMode()
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        for _, eff in ipairs(Lighting:GetChildren()) do
+            if eff:IsA("PostEffect") or eff:IsA("BloomEffect") or eff:IsA("BlurEffect")
+                or eff:IsA("ColorCorrectionEffect") or eff:IsA("DepthOfFieldEffect")
+                or eff:IsA("SunRaysEffect") then
+                eff.Enabled = false
+            elseif eff:IsA("Atmosphere") or eff:IsA("Clouds") then
+                pcall(function() eff:Destroy() end)
+            end
+        end
+    end)
+
+    pcall(function()
+        local terrain = workspace:FindFirstChildOfClass("Terrain")
+        if terrain then
+            terrain.WaterWaveSize = 0
+            terrain.WaterWaveSpeed = 0
+            terrain.WaterReflectance = 0
+            terrain.WaterTransparency = 0
+            pcall(function() terrain.Decoration = false end)
+        end
+    end)
+
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+
+    task.spawn(function()
+        local list = workspace:GetDescendants()
+        for i, d in ipairs(list) do
+            pcall(applyObjectLowGfx, d)
+            if i % 350 == 0 then
+                task.wait()
+            end
+        end
+        notify("ปรับภาพกาก + Boost FPS เรียบร้อยแล้ว!", "Success", 3)
+    end)
+end
+
+fpsConns[#fpsConns + 1] = workspace.DescendantAdded:Connect(function(d)
+    if not autoFpsClean then return end
+    if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+        or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles")
+        or d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight") then
+        pcall(function() d.Enabled = false end)
+    end
+end)
+
+local Menu = SettingsTab:AddLeftGroupbox({ Name = "เมนู", Icon = "monitor" })
+
+Menu:CreateKeybind({
+    Name = "ปุ่มเปิด/ปิด UI",
+    CurrentKeybind = "RightControl",
+    Flag = "ToggleUIKey",
+    Callback = function() end,
+    OnChanged = function(key) Window:SetKeybind(key) end,
+})
+
+local function shutdown()
+    scriptAlive = false
+    running = false
+    token = token + 1
+    pcall(releaseAll)
+    cancelWalk(true)
+    pcall(function() phaseConn:Disconnect() end)
+    if type(env._SupportS_RH_SpearCleanup) == "function" then
+        pcall(env._SupportS_RH_SpearCleanup)
+    end
+    -- ปิด Anti-AFK & คืนค่า 3D / ล้าง FPS hooks
+    antiAfkOn = false
+    autoFpsClean = false
+    if disable3D then
+        disable3D = false
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    end
+    for _, c in ipairs(antiAfkConns) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(fpsConns) do pcall(function() c:Disconnect() end) end
+    pcall(function() Window:Destroy() end)
+end
+env.SupportS_Shutdown = shutdown
+
+Menu:CreateButton({
+    Name = "ปิด UI",
+    Icon = "power",
+    Callback = function()
+        Library:Confirm({
+            Title = "ปิด UI?",
+            ConfirmText = "ปิด",
+            Callback = function()
+                shutdown()
+                Window:Destroy()
+            end,
+        })
+    end,
+})
+
+--==================================================
+-- CONFIG & THEME
+--==================================================
+
+SettingsTab:CreateConfigManager({ Name = CONFIG_NAME, Side = "Left" })
+SettingsTab:CreateThemeManager({ Name = "ธีม", Side = "Right" })
+
+local FpsBox = SettingsTab:AddRightGroupbox({ Name = FPS_BOX_NAME, Icon = "zap" })
+
+FpsBox:CreateButton({
+    Name = "ปรับภาพกาก + Boost FPS (กดใช้ทันที)",
+    Callback = function()
+        notify("กำลังปรับภาพกาก + Boost FPS...", "Success", 2)
+        applyPotatoMode()
+    end,
+})
+
+makeToggle(FpsBox, "ปิดเอฟเฟกต์เกิดใหม่อัตโนมัติ (กันแลค)", false, "AutoFpsClean", function(on)
+    autoFpsClean = on
+end)
+
+makeToggle(FpsBox, "ปิดภาพ 3D (ประหยัดเครื่องสุดๆ ตอน AFK)", false, "Disable3DRender", function(on)
+    disable3D = on
+    pcall(function()
+        RunService:Set3dRenderingEnabled(not on)
+    end)
+end)
+
+makeSlider(FpsBox, "ปลดล็อก FPS สูงสุด", 30, 240, 10, 120, " FPS", "FpsCap",
+    { 30, 60, 120, 144, 240 }, function(v)
+        if type(setfpscap) == "function" then
+            pcall(setfpscap, v)
+        end
+    end)
+
+local function HideExtras()
+    pcall(function()
+        for _, gb in ipairs(SettingsTab._groupboxes) do
+            if gb.Name ~= CONFIG_NAME and gb.Name ~= FPS_BOX_NAME then
+                gb:SetVisible(false)
+            end
+        end
+    end)
+end
+
+HideExtras()
+task.defer(HideExtras)
+
+--==================================================
+-- AUTO SPEARFISHING MODULE (หน้าไม้ยิงปลา: ขึ้นยาง + เล็งค้าง + จับปลาโผล่ + ดึงออโต้)
+--==================================================
+;(function()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
+    local ContextActionService = game:GetService("ContextActionService")
+    local SharedFolder = ReplicatedStorage:FindFirstChild("Shared")
+    local SpearConfig = SharedFolder and SharedFolder:FindFirstChild("SpearConfig")
+    local SpearRig = SharedFolder and SharedFolder:FindFirstChild("SpearRig")
+    local FishCfgMod = SharedFolder and SharedFolder:FindFirstChild("FishingConfig")
+    local okSC, SC = pcall(require, SpearConfig)
+    local okSR, SR = pcall(require, SpearRig)
+    local okFC, FCFG = pcall(require, FishCfgMod)
+    if not (okSC and type(SC) == "table") then SC = nil end
+    if not (okSR and type(SR) == "table") then SR = nil end
+    if not (okFC and type(FCFG) == "table") then FCFG = nil end
+
+    local getUpvals = (debug and debug.getupvalues) or getupvalues
+    local dbgInfo = debug and debug.info
+
+    local SState = {
+        Enabled = false,
+        HoldAim = true,
+        AimFrontZone = true,
+        AutoPull = true,
+        AutoEquip = true,
+        ShowESP = true,
+        Priority = "ใกล้สุด (Nearest)",
+        MaxDist = 80,
+        MinKg = 0,
+        FireDelayMs = 200,
+    }
+
+    local SBind = {
+        u11 = nil,
+        u128 = nil,
+        u371 = nil,
+        send = nil,
+        launch = nil,
+        trace = nil,
+        riseList = nil,
+        startReel = nil,
+    }
+
+    local spearAlive = true
+    local caughtCount = 0
+    local lastCaughtName = "-"
+    local lastActionSeen = ""
+    local lastNoBandNotify = 0
+    local aimLockAt = 0
+    local lockedFishId = nil
+    local statusLbl = nil
+    local lastStatusTxt = ""
+
+    local function setSpearStatus(txt)
+        if txt == lastStatusTxt then return end
+        lastStatusTxt = txt
+        if statusLbl then
+            setBtnText(statusLbl, txt)
+        end
+    end
+
+    local function resolveBindings()
+        if SBind.u11 and SBind.launch and SBind.riseList and SBind.send then
+            return true
+        end
+        if type(getconnections) ~= "function" or type(getUpvals) ~= "function" then
+            return false
+        end
+        local okC, conns = pcall(getconnections, RunService.RenderStepped)
+        if not (okC and type(conns) == "table") then return false end
+
+        for _, c in ipairs(conns) do
+            local fn = c and c.Function
+            if type(fn) == "function" then
+                local okU, ups = pcall(getUpvals, fn)
+                if okU and type(ups) == "table" then
+                    local foundU11, foundU128, foundU371 = nil, nil, nil
+                    local foundSend, foundLaunch, foundReel = nil, nil, nil
+                    for _, v in pairs(ups) do
+                        if type(v) == "table" then
+                            if v.action ~= nil and v.cocked ~= nil and v.load ~= nil then
+                                foundU11 = v
+                            elseif v.yaw ~= nil and v.pitch ~= nil and v.breathReady ~= nil then
+                                foundU128 = v
+                            elseif v.got ~= nil and v.strain ~= nil and v.state ~= nil then
+                                foundU371 = v
+                            end
+                        elseif type(v) == "function" and dbgInfo then
+                            local okN, nm = pcall(dbgInfo, v, "n")
+                            if okN then
+                                if nm == "send" then
+                                    foundSend = v
+                                elseif nm == "shoot" then
+                                    foundLaunch = v
+                                elseif nm == "startReel" then
+                                    foundReel = v
+                                end
+                            end
+                        end
+                    end
+                    if foundU11 and foundLaunch then
+                        SBind.u11 = foundU11
+                        SBind.u128 = foundU128 or SBind.u128
+                        SBind.u371 = foundU371 or SBind.u371
+                        SBind.send = foundSend or SBind.send
+                        SBind.launch = foundLaunch
+                        SBind.startReel = foundReel or SBind.startReel
+
+                        local okSU, sUps = pcall(getUpvals, foundLaunch)
+                        if okSU and type(sUps) == "table" then
+                            for _, sv in pairs(sUps) do
+                                if type(sv) == "function" and dbgInfo then
+                                    local okN, nm = pcall(dbgInfo, sv, "n")
+                                    if okN then
+                                        if nm == "riseList" then
+                                            SBind.riseList = sv
+                                        elseif nm == "trace" then
+                                            SBind.trace = sv
+                                        elseif nm == "send" and not SBind.send then
+                                            SBind.send = sv
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        break
+                    end
+                end
+            end
+        end
+
+        return SBind.u11 ~= nil and SBind.launch ~= nil and SBind.riseList ~= nil and SBind.send ~= nil
+    end
+
+    local function findSpearTool(container)
+        if not container then return nil end
+        local attrName = (SC and SC.ToolAttr) or "SpearGun"
+        for _, ch in ipairs(container:GetChildren()) do
+            if ch:IsA("Tool") and ch:GetAttribute(attrName) == true then
+                return ch
+            end
+        end
+        return nil
+    end
+
+    local function ensureSpearEquipped()
+        local char = lp.Character
+        if not char then return nil end
+        local held = findSpearTool(char)
+        if held then return held end
+        if not SState.AutoEquip then return nil end
+        local bp = lp:FindFirstChildOfClass("Backpack")
+        local inBag = findSpearTool(bp)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if inBag and hum and hum.Health > 0 then
+            pcall(function() hum:EquipTool(inBag) end)
+            return inBag
+        end
+        return nil
+    end
+
+    local function getFishDisplayName(classId)
+        if FCFG and type(FCFG.classOf) == "function" and classId then
+            local ok, info = pcall(FCFG.classOf, classId)
+            if ok and type(info) == "table" then
+                return tostring(info.NameTh or info.Name or classId), tonumber(info.Stars) or 1
+            end
+        end
+        return tostring(classId or "ปลา"), 1
+    end
+
+    local function getMuzzlePos()
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hrp and hrp:IsA("BasePart")) then return nil end
+        local u11 = SBind.u11
+        if u11 and u11.rig and u11.rig.lastGunL and SC and SR then
+            local okK, kit = pcall(function()
+                return SR.kit(SC.parseLoad(u11.load).model)
+            end)
+            if okK and kit and kit.spearOff then
+                return (hrp.CFrame * u11.rig.lastGunL * kit.spearOff).Position
+            end
+        end
+        local head = char:FindFirstChild("Head")
+        if head and head:IsA("BasePart") then
+            return head.Position + Vector3.new(0, 0.12, 0) + hrp.CFrame.RightVector * 0.35
+        end
+        return hrp.Position + Vector3.new(0, 1.4, 0)
+    end
+
+    local function enterHoldAim()
+        local u11, u128 = SBind.u11, SBind.u128
+        if not (u11 and u128 and SBind.send) then return false end
+        if u11.action == "aim" and u128.on then return true end
+        local now = workspace:GetServerTimeNow()
+        local cam = workspace.CurrentCamera
+        local lv = cam and cam.CFrame.LookVector or Vector3.new(0, -0.35, -1)
+        u128.yaw = math.atan2(-lv.X, -lv.Z)
+        u128.pitch = math.clamp(math.asin(math.clamp(lv.Y, -1, 1)), -0.7, 0.08)
+        u128.pendY = 0
+        u128.pendP = 0
+        u128.on = true
+        u128.sticky = true
+        u128.input = nil
+        u128.t0 = now
+        u128.exitOnUp = false
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = false end
+        u11.pitchLock = true
+        u11.fireAfterAim = false
+        u11.action = "aim"
+        u11.t0 = now
+        pcall(SBind.send)
+        return true
+    end
+
+    local function exitHoldAim(setCarry)
+        local u11, u128 = SBind.u11, SBind.u128
+        if u128 and u128.on then
+            u128.on = false
+            u128.input = nil
+            u128.pendY = 0
+            u128.pendP = 0
+        end
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = true end
+        if u11 then
+            u11.pitchLock = false
+            if setCarry and u11.action == "aim" then
+                u11.action = "carry"
+                u11.t0 = workspace:GetServerTimeNow()
+                if SBind.send then pcall(SBind.send) end
+            end
+        end
+        pcall(function() ContextActionService:UnbindAction("SpearBreath") end)
+    end
+
+    local function aimCameraAtPoint(targetPos)
+        local u11, u128 = SBind.u11, SBind.u128
+        local char = lp.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local head = char and char:FindFirstChild("Head")
+        if not (hrp and u128) then return end
+
+        local eye = (head and head:IsA("BasePart"))
+            and (head.Position + Vector3.new(0, 0.12, 0) + hrp.CFrame.RightVector * 0.32)
+            or (hrp.Position + Vector3.new(0, 1.5, 0))
+        local delta = targetPos - eye
+        if delta.Magnitude < 0.5 then return end
+
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        if flat.Magnitude > 0.05 then
+            local yaw = math.atan2(-delta.X, -delta.Z)
+            local pMin = math.rad((SC and SC.Aim and SC.Aim.PitchMin) or -70)
+            local pMax = math.rad((SC and SC.Aim and SC.Aim.PitchMax) or 25)
+            local pitch = math.clamp(math.asin(math.clamp(delta.Unit.Y, -1, 1)), pMin, pMax)
+            u128.yaw = yaw
+            u128.pitch = pitch
+            u128.pendY = 0
+            u128.pendP = 0
+            u128.breathUntil = workspace:GetServerTimeNow() + 1.5
+            if u11 then
+                u11.pitch = pitch
+            end
+            pcall(function()
+                hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit)
+            end)
+        end
+    end
+
+    local function computeLeadDir(r, muzzlePos, now, stats)
+        if not (SC and type(SC.riseAt) == "function" and type(SC.hitTest) == "function") then
+            return nil, nil
+        end
+        local spd = (stats and stats.speed) or 70
+        local slow = (stats and stats.slow) or 0.35
+        local zoneOffsets = SState.AimFrontZone and { 0.40, 0.0 } or { 0.0, 0.35 }
+
+        for _, zOff in ipairs(zoneOffsets) do
+            local posNow, fwdNow, _, phaseNow = SC.riseAt(r, now)
+            if posNow and (phaseNow == "up" or phaseNow == "stay") then
+                local aimPt = posNow + (fwdNow or Vector3.new(0, 0, 1)) * ((r.L or 1) * zOff)
+                -- ทำนายตำแหน่งปลาตามเวลาบินของลูกดอก 2 รอบ
+                for _ = 1, 2 do
+                    local d = (aimPt - muzzlePos).Magnitude
+                    local estT = d / math.max(spd, 10)
+                    if SBind.trace then
+                        local okTr, trR, trW = pcall(SBind.trace, muzzlePos, (aimPt - muzzlePos).Unit)
+                        if okTr and trW and trW >= 0 and trW < d then
+                            estT = trW / math.max(spd, 10) + (d - trW) / math.max(spd * slow, 5)
+                        end
+                    end
+                    local pFut, fFut = SC.riseAt(r, now + estT)
+                    if pFut then
+                        aimPt = pFut + (fFut or Vector3.new(0, 0, 1)) * ((r.L or 1) * zOff)
+                    end
+                end
+
+                local diff = aimPt - muzzlePos
+                if diff.Magnitude >= 1.2 then
+                    local dir = diff.Unit
+                    local trR, trW = (stats and stats.range) or 80, -1
+                    if SBind.trace then
+                        local okTr, rOut, wOut = pcall(SBind.trace, muzzlePos, dir)
+                        if okTr and type(rOut) == "number" then
+                            trR = rOut
+                            trW = tonumber(wOut) or -1
+                        end
+                    end
+                    local okH, hitR, hitZone = pcall(SC.hitTest, { r }, muzzlePos, dir, trR, trW, now, stats)
+                    if okH and hitR == r then
+                        return dir, aimPt, hitZone
+                    end
+                end
+            end
+        end
+        return nil, nil, nil
+    end
+
+    local function findBestSurfacingFish()
+        if not (SBind.riseList and SC and SBind.u11) then return nil, 0 end
+        local muzzlePos = getMuzzlePos()
+        if not muzzlePos then return nil, 0 end
+
+        local now = workspace:GetServerTimeNow()
+        local okSt, stats = pcall(function()
+            return SC.stats(SC.parseLoad(SBind.u11.load))
+        end)
+        if not (okSt and type(stats) == "table") then return nil, 0 end
+
+        local maxRange = math.min(tonumber(SState.MaxDist) or 80, tonumber(stats.range) or 80)
+        local okList, list = pcall(SBind.riseList)
+        if not (okList and type(list) == "table") then return nil, 0 end
+
+        local best = nil
+        local bestScore = -math.huge
+        local visibleCount = 0
+
+        for _, r in ipairs(list) do
+            if type(r) == "table" then
+                local pos, _, _, phase = SC.riseAt(r, now)
+                if pos and (phase == "up" or phase == "stay") then
+                    local dist = (pos - muzzlePos).Magnitude
+                    if dist <= maxRange then
+                        visibleCount = visibleCount + 1
+                        local kg = tonumber(r.kg) or 0
+                        if kg >= (tonumber(SState.MinKg) or 0) then
+                            local dir, aimPt, zone = computeLeadDir(r, muzzlePos, now, stats)
+                            if dir and aimPt then
+                                local nameTh, stars = getFishDisplayName(r.c)
+                                local score
+                                if SState.Priority == "ตัวใหญ่สุด (Biggest kg)" then
+                                    score = kg * 100 - dist * 0.2
+                                elseif SState.Priority == "หายากสุด (Highest Stars)" then
+                                    score = stars * 1000 + kg * 10 - dist * 0.2
+                                else
+                                    score = -dist
+                                end
+                                if score > bestScore then
+                                    bestScore = score
+                                    best = {
+                                        r = r,
+                                        id = r.id,
+                                        dir = dir,
+                                        aimPt = aimPt,
+                                        dist = dist,
+                                        kg = kg,
+                                        nameTh = nameTh,
+                                        zone = zone,
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        return best, visibleCount
+    end
+
+    -- Surfacing Fish ESP (เบาเครื่อง ไม่ใช้ Highlight)
+    local espFolder = nil
+    local espPool = {} -- [id] = { part, bb, lbl }
+
+    local function getEspParent()
+        if type(gethui) == "function" then
+            local okH, h = pcall(gethui)
+            if okH and typeof(h) == "Instance" then return h end
+        end
+        local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+        if okC and cg then return cg end
+        return lp:FindFirstChildOfClass("PlayerGui")
+    end
+
+    local function clearSpearESP()
+        for id, rec in pairs(espPool) do
+            if rec.part then pcall(function() rec.part:Destroy() end) end
+            if rec.bb then pcall(function() rec.bb:Destroy() end) end
+            espPool[id] = nil
+        end
+    end
+
+    local function updateSpearESP()
+        if not spearAlive then return end
+        if not (SState.ShowESP and SBind.riseList and SC) then
+            if next(espPool) ~= nil then clearSpearESP() end
+            return
+        end
+        if not (espFolder and espFolder.Parent) then
+            local parent = getEspParent()
+            if parent then
+                local old = parent:FindFirstChild("_SupportS_RH_SpearESP")
+                if old then pcall(function() old:Destroy() end) end
+                espFolder = Instance.new("Folder")
+                espFolder.Name = "_SupportS_RH_SpearESP"
+                espFolder.Parent = parent
+            end
+        end
+        if not espFolder then return end
+
+        local now = workspace:GetServerTimeNow()
+        local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        local refPos = myRoot and myRoot.Position
+        local okL, list = pcall(SBind.riseList)
+        local seen = {}
+
+        if okL and type(list) == "table" then
+            for _, r in ipairs(list) do
+                if type(r) == "table" and r.id then
+                    local pos, _, _, phase = SC.riseAt(r, now)
+                    if pos and (phase == "up" or phase == "stay") then
+                        local dist = refPos and (pos - refPos).Magnitude or 0
+                        if dist <= 220 then
+                            seen[r.id] = true
+                            local rec = espPool[r.id]
+                            if not (rec and rec.part and rec.part.Parent and rec.bb and rec.bb.Parent) then
+                                local anchor = Instance.new("Part")
+                                anchor.Name = "FishMark_" .. tostring(r.id)
+                                anchor.Anchored = true
+                                anchor.CanCollide = false
+                                anchor.CanQuery = false
+                                anchor.CanTouch = false
+                                anchor.Transparency = 1
+                                anchor.Size = Vector3.new(0.2, 0.2, 0.2)
+                                anchor.Parent = workspace
+
+                                local bb = Instance.new("BillboardGui")
+                                bb.Adornee = anchor
+                                bb.AlwaysOnTop = true
+                                bb.Size = UDim2.fromOffset(170, 32)
+                                bb.StudsOffset = Vector3.new(0, 2.2, 0)
+                                bb.Parent = espFolder
+
+                                local lbl = Instance.new("TextLabel")
+                                lbl.Size = UDim2.fromScale(1, 1)
+                                lbl.BackgroundTransparency = 1
+                                lbl.Font = Enum.Font.GothamBold
+                                lbl.TextSize = 12
+                                lbl.TextColor3 = Color3.fromRGB(115, 245, 255)
+                                lbl.TextStrokeColor3 = Color3.fromRGB(10, 15, 22)
+                                lbl.TextStrokeTransparency = 0.2
+                                lbl.Parent = bb
+
+                                rec = { part = anchor, bb = bb, lbl = lbl }
+                                espPool[r.id] = rec
+                            end
+                            rec.part.CFrame = CFrame.new(pos)
+                            local nameTh = getFishDisplayName(r.c)
+                            local kg = tonumber(r.kg) or 0
+                            rec.lbl.Text = string.format("%s %.1fkg [%dm]", nameTh, kg, math.floor(dist))
+                            rec.lbl.TextColor3 = (dist <= (tonumber(SState.MaxDist) or 80))
+                                and Color3.fromRGB(120, 255, 160)
+                                or Color3.fromRGB(255, 210, 110)
+                        end
+                    end
+                end
+            end
+        end
+
+        for id, rec in pairs(espPool) do
+            if not seen[id] then
+                if rec.part then pcall(function() rec.part:Destroy() end) end
+                if rec.bb then pcall(function() rec.bb:Destroy() end) end
+                espPool[id] = nil
+            end
+        end
+    end
+
+    -- เสริมความเร็วคลิกช่วงปลาดึงสู้ (dash) ของหน้าไม้ยิงปลาให้เกาะกลางแถบไม่หลุดแม้ปลาตัวใหญ่
+    local spearDashConn = RunService.Heartbeat:Connect(function()
+        if not (spearAlive and scriptAlive and SState.Enabled and SState.AutoPull) then return end
+        local u11 = SBind.u11
+        local u371 = SBind.u371
+        if u11 and u371 and u11.action == "down" and u371.on and u371.state == "dash" then
+            local m = tonumber(u371.m) or 0.5
+            local c = tonumber(u371.c) or 0.5
+            local vel = tonumber(u371.v) or 0
+            if m + vel * 0.08 < c + 0.015 then
+                u371.taps = (u371.taps or 0) + 1
+            end
+        end
+    end)
+
+    -- ลูปหลักออโต้หน้าไม้ยิงปลา
+    local spearThread = task.spawn(function()
+        while spearAlive and scriptAlive do
+            if not SState.Enabled then
+                if SBind.u11 and SBind.u11.devAuto then
+                    SBind.u11.devAuto = nil
+                end
+                if SState.ShowESP then
+                    resolveBindings()
+                    pcall(updateSpearESP)
+                    task.wait(0.25)
+                else
+                    if next(espPool) ~= nil then clearSpearESP() end
+                    task.wait(0.6)
+                end
+                continue
+            end
+
+            if not resolveBindings() then
+                setSpearStatus("สถานะ: รอระบบปืนยิงปลา (SpearClient)...")
+                task.wait(0.6)
+                continue
+            end
+
+            local tool = ensureSpearEquipped()
+            local u11 = SBind.u11
+            local u128 = SBind.u128
+            local u371 = SBind.u371
+            if not (tool and u11 and u11.tool and u11.rig) then
+                setSpearStatus("สถานะ: กรุณาถือปืนยิงปลา (หรือเปิดถือปืนอัตโนมัติ)")
+                task.wait(0.4)
+                continue
+            end
+
+            pcall(updateSpearESP)
+
+            local act = tostring(u11.action or "carry")
+            if act == "trophy" and lastActionSeen ~= "trophy" then
+                caughtCount = caughtCount + 1
+                if u11.catch and u11.catch.c then
+                    lastCaughtName = getFishDisplayName(u11.catch.c)
+                end
+            end
+            lastActionSeen = act
+
+            local okP, parsed = pcall(SC.parseLoad, u11.load)
+            local needPairs = (okP and parsed and parsed.pairs) or 1
+
+            -- 1) ดึงปลาออโต้เมื่อโดนปลาแล้ว
+            if act == "down" then
+                if SState.AutoPull then
+                    u11.devAuto = true
+                    setSpearStatus(string.format("สถานะ: กำลังดึงปลาขึ้นฝั่ง... | ได้แล้ว %d ตัว", caughtCount))
+                else
+                    u11.devAuto = nil
+                    setSpearStatus(string.format("สถานะ: โดนปลาแล้ว! (ดึงเอง) | ได้แล้ว %d ตัว", caughtCount))
+                end
+                task.wait(0.15)
+                continue
+            else
+                if u11.devAuto then u11.devAuto = nil end
+            end
+
+            -- 2) แก้ฉมวกติดตออัตโนมัติ
+            if act == "stuck" then
+                u11.stuckP = (u11.stuckP or 0) + 1
+                u11.tugAt = os.clock()
+                setSpearStatus("สถานะ: ฉมวกติด! กำลังกระชากออก...")
+                task.wait(0.12)
+                continue
+            end
+
+            -- 3) รอแอนิเมชันกำลังขึ้นยาง / ยิง / เก็บสาย / ชูปลา
+            if act == "cock" then
+                setSpearStatus(string.format("สถานะ: กำลังขึ้นยาง (%d/%d)... | ได้แล้ว %d ตัว", u11.cocked or 0, needPairs, caughtCount))
+                task.wait(0.15)
+                continue
+            elseif act == "fire" or act == "reel" or act == "pickup" or act == "trophy" or act == "lift" then
+                setSpearStatus(string.format("สถานะ: %s... | ได้แล้ว %d ตัว (ล่าสุด: %s)", act, caughtCount, lastCaughtName))
+                task.wait(0.15)
+                continue
+            end
+
+            -- 4) ยังขึ้นยางไม่ครบ -> ขึ้นยางทันที
+            if (u11.cocked or 0) < needPairs then
+                if u11.tool:GetAttribute("NB") == true then
+                    if os.clock() - lastNoBandNotify > 8 then
+                        lastNoBandNotify = os.clock()
+                        notify("ยางหมด! กรุณาซื้อยางที่ร้านปืนยางน้าหนุ่ย", "Warning", 4)
+                    end
+                    setSpearStatus("สถานะ: ยางหมด! ซื้อยางเพิ่มก่อน")
+                    task.wait(1.0)
+                    continue
+                end
+                if u128 and u128.on then exitHoldAim(true) end
+                u11.action = "cock"
+                u11.t0 = workspace:GetServerTimeNow()
+                pcall(SBind.send)
+                setSpearStatus(string.format("สถานะ: เริ่มขึ้นยาง (%d/%d)...", u11.cocked or 0, needPairs))
+                task.wait(0.2)
+                continue
+            end
+
+            -- 5) ขึ้นยางครบแล้ว -> เล็งค้างไว้ (ถ้าเปิด HoldAim)
+            if SState.HoldAim and not (act == "aim" and u128 and u128.on) then
+                enterHoldAim()
+            end
+
+            -- 6) ค้นหาปลาที่โผล่ขึ้นมาในระยะยิง
+            local target, visCount = findBestSurfacingFish()
+            if not target then
+                lockedFishId = nil
+                aimLockAt = 0
+                setSpearStatus(string.format("สถานะ: ขึ้นยาง+เล็งรอปลาโผล่ (พบในระยะ %d ตัว) | ได้แล้ว %d ตัว", visCount, caughtCount))
+                task.wait(0.12)
+                continue
+            end
+
+            -- เข้าสู่โหมดเล็งหากยังไม่ได้เล็ง
+            if not (u11.action == "aim" and u128 and u128.on) then
+                enterHoldAim()
+            end
+
+            -- หันเป้าไปยังตัวปลาที่โผล่
+            aimCameraAtPoint(target.aimPt)
+            if lockedFishId ~= target.id then
+                lockedFishId = target.id
+                aimLockAt = os.clock()
+            end
+
+            local nowSrv = workspace:GetServerTimeNow()
+            local aimInWait = (SC and SC.T and SC.T.aimIn) or 0.22
+            local fireDelaySec = math.clamp(tonumber(SState.FireDelayMs) or 200, 50, 1000) / 1000
+            if (nowSrv - (u11.t0 or 0)) >= (aimInWait + 0.04) and (os.clock() - aimLockAt) >= fireDelaySec then
+                -- คำนวณทิศทางล่าสุดอีกครั้งก่อนปล่อยลูกดอกเพื่อความแม่นยำสูงสุด
+                local muzzleNow = getMuzzlePos()
+                local okSt, statsNow = pcall(function()
+                    return SC.stats(SC.parseLoad(u11.load))
+                end)
+                local finalDir = target.dir
+                if muzzleNow and okSt and statsNow then
+                    local freshDir, freshPt = computeLeadDir(target.r, muzzleNow, workspace:GetServerTimeNow(), statsNow)
+                    if freshDir and freshPt then
+                        finalDir = freshDir
+                        aimCameraAtPoint(freshPt)
+                    else
+                        -- ปลาจมไปแล้ว ยกเลิกการยิงรอบนี้
+                        lockedFishId = nil
+                        task.wait(0.08)
+                        continue
+                    end
+                end
+
+                -- ออกจากโหมดเล็งแบบเดียวกับ fireShot() แล้วสั่งยิง
+                local followSec = (SC and SC.Aim and SC.Aim.Follow) or 0.7
+                if u128 then
+                    u128.on = false
+                    u128.follow = workspace:GetServerTimeNow() + followSec
+                    u128.input = nil
+                end
+                local char = lp.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if hum then hum.AutoRotate = true end
+                u11.pitchLock = false
+                pcall(function() ContextActionService:UnbindAction("SpearBreath") end)
+
+                setSpearStatus(string.format("สถานะ: ยิง %s (%.1fkg · %dm)!", target.nameTh, target.kg, math.floor(target.dist)))
+                pcall(SBind.launch, finalDir)
+                lockedFishId = nil
+                aimLockAt = 0
+                task.wait(0.25)
+            else
+                setSpearStatus(string.format("สถานะ: ล็อคเป้า %s (%.1fkg · %dm)...", target.nameTh, target.kg, math.floor(target.dist)))
+                task.wait(0.06)
+            end
+        end
+    end)
+
+    -- UI ในแท็บ "หน้าไม้ยิงปลา"
+    local SpearMainBox = SpearTab:AddLeftGroupbox({ Name = "ออโต้หน้าไม้ยิงปลา (Auto Speargun)", Icon = "crosshair" })
+    local SpearOptBox  = SpearTab:AddRightGroupbox({ Name = "ตั้งค่าเป้าหมาย & ESP ปลาโผล่", Icon = "eye" })
+
+    makeToggle(SpearMainBox, "เปิดออโต้หน้าไม้ (ขึ้นยาง + เล็ง + ยิงปลาโผล่)", false, "AutoSpearEnabled", function(on)
+        SState.Enabled = on
+        if on then
+            if resolveBindings() then
+                notify("เปิดออโต้หน้าไม้ยิงปลาแล้ว (ขึ้นยาง + เล็งรอปลาโผล่)", "Success", 3)
+            else
+                notify("กำลังรอระบบปืนยิงปลา... กรุณาถือปืนยิงปลาก่อน", "Warning", 3)
+            end
+        else
+            if SBind.u11 then SBind.u11.devAuto = nil end
+            exitHoldAim(true)
+            setSpearStatus("สถานะ: ปิดอยู่ | ยิงได้รอบนี้ " .. tostring(caughtCount) .. " ตัว")
+            notify("ปิดออโต้หน้าไม้ยิงปลาแล้ว", "Success", 2)
+        end
+    end)
+
+    makeToggle(SpearMainBox, "เล็งค้างไว้รอปลาโผล่ (Hold Aim)", true, "AutoSpearHoldAim", function(on)
+        SState.HoldAim = on
+        if not on then exitHoldAim(true) end
+    end)
+
+    makeToggle(SpearMainBox, "เล็งหัวยิง (+20% ราคาขาย)", true, "AutoSpearHeadshot", function(on)
+        SState.AimFrontZone = on
+    end)
+
+    makeToggle(SpearMainBox, "ดึงปลาออโต้หลังยิงโดน (Auto Pull)", true, "AutoSpearPull", function(on)
+        SState.AutoPull = on
+        if not on and SBind.u11 then SBind.u11.devAuto = nil end
+    end)
+
+    makeToggle(SpearMainBox, "ถือปืนยิงปลาจากกระเป๋าอัตโนมัติ", true, "AutoSpearEquip", function(on)
+        SState.AutoEquip = on
+    end)
+
+    SpearMainBox:CreateButton({
+        Name = "ขึ้นยาง + เล็งทันที (1 ครั้ง)",
+        Callback = function()
+            if not resolveBindings() then
+                return notify("ยังไม่พบระบบปืนยิงปลา (กรุณาถือปืนก่อน)", "Warning", 3)
+            end
+            ensureSpearEquipped()
+            local u11 = SBind.u11
+            if not (u11 and u11.tool) then
+                return notify("กรุณาถือปืนยิงปลาก่อน", "Warning", 3)
+            end
+            local okP, parsed = pcall(SC.parseLoad, u11.load)
+            local pairsN = (okP and parsed and parsed.pairs) or 1
+            if (u11.cocked or 0) < pairsN then
+                u11.action = "cock"
+                u11.t0 = workspace:GetServerTimeNow()
+                pcall(SBind.send)
+                notify("กำลังขึ้นยางปืนยิงปลา...", "Success", 2)
+            else
+                enterHoldAim()
+                notify("เข้าโหมดเล็งค้างไว้แล้ว!", "Success", 2)
+            end
+        end,
+    })
+
+    statusLbl = SpearMainBox:CreateButton({
+        Name = "สถานะ: ปิดอยู่ | ยิงได้รอบนี้ 0 ตัว",
+        Callback = function()
+            notify(lastStatusTxt ~= "" and lastStatusTxt or "สถานะ: ปิดอยู่", "Success", 3)
+        end,
+    })
+
+    local prioList = { "ใกล้สุด (Nearest)", "ตัวใหญ่สุด (Biggest kg)", "หายากสุด (Highest Stars)" }
+    local prioDd = tryMethod(SpearOptBox, { "CreateDropdown", "AddDropdown" }, {
+        Name = "ลำดับการเลือกปลา",
+        Options = prioList,
+        Values = prioList,
+        CurrentOption = prioList[1],
+        Default = prioList[1],
+        Flag = "AutoSpearPriority",
+        Callback = function(v)
+            if type(v) == "table" then v = v[1] end
+            if type(v) == "string" then SState.Priority = v end
+        end,
+    })
+    if not prioDd then
+        makeCycle(SpearOptBox, "ลำดับการเลือกปลา", prioList, 1, function(v) SState.Priority = v end)
+    end
+
+    makeSlider(SpearOptBox, "ระยะยิงสูงสุด", 15, 150, 5, 80, " studs", "AutoSpearMaxDist",
+        { 30, 50, 80, 100, 150 }, function(v) SState.MaxDist = v end)
+
+    makeSlider(SpearOptBox, "น้ำหนักปลาขั้นต่ำที่ยิง", 0, 50, 0.5, 0, " kg", "AutoSpearMinKg",
+        { 0, 1, 3, 5, 10, 20 }, function(v) SState.MinKg = v end)
+
+    makeSlider(SpearOptBox, "หน่วงเวลาก่อนยิง", 50, 800, 50, 200, " ms", "AutoSpearDelayMs",
+        { 100, 200, 350, 500 }, function(v) SState.FireDelayMs = v end)
+
+    makeToggle(SpearOptBox, "ESP ปลาที่โผล่ขึ้นมา (แสดงชื่อ/น้ำหนัก/ระยะ)", true, "AutoSpearESP", function(on)
+        SState.ShowESP = on
+        if not on then clearSpearESP() end
+    end)
+
+    env._SupportS_RH_SpearCleanup = function()
+        spearAlive = false
+        SState.Enabled = false
+        SState.ShowESP = false
+        if spearDashConn then pcall(function() spearDashConn:Disconnect() end) end
+        if SBind.u11 then SBind.u11.devAuto = nil end
+        exitHoldAim(true)
+        clearSpearESP()
+        if espFolder and espFolder.Parent then
+            pcall(function() espFolder:Destroy() end)
+        end
+        pcall(task.cancel, spearThread)
+        env._SupportS_RH_SpearCleanup = nil
+    end
+end)()
+
+--==================================================
+-- LOAD
+--==================================================
+
+Window:LoadAutoload()
+
+log("ready phase=" .. phase())
+
+Library:Notify({
+    Title = SCRIPT_NAME,
+    Content = "โหลดสำเร็จ!",
+    Type = "Success",
+    Duration = 3,
+})
