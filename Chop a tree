@@ -1,0 +1,2999 @@
+--[[ Support S || ตัดต้นไม้และปลูกไข่ (v3.9)
+     ตัดไม้อัตโนมัติ + ฝึกพลังอัตโนมัติ + อัปเกรด + ไข่และสัตว์เลี้ยง (นำ Market Sniper และ Noclip ออก เปลี่ยนเป็นเดินอ้อมสิ่งกีดขวางด้วย Pathfinding แทน)
+]]
+
+local genv = (getgenv and getgenv()) or _G
+if type(genv._SupportS_ChopTree_Cleanup) == "function" then
+    pcall(genv._SupportS_ChopTree_Cleanup)
+    task.wait(0.2)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+local PathfindingService = game:GetService("PathfindingService")
+local Lighting = game:GetService("Lighting")
+local StatsService = game:GetService("Stats")
+local CoreGui = game:GetService("CoreGui")
+local VirtualUser = game:GetService("VirtualUser")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local EggGame = ReplicatedStorage:WaitForChild("EggGame")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local TreesCfg = require(EggGame:WaitForChild("Trees"))
+local GameCfg = require(EggGame:WaitForChild("Config"))
+local MountsMod = require(EggGame:WaitForChild("Mounts"))
+local ZonesMod = require(EggGame:WaitForChild("Zones"))
+local BaseLayout = require(Shared:WaitForChild("BaseLayout"))
+local SharedCfg = require(Shared:WaitForChild("Config"))
+local CurtainRules = require(Shared:WaitForChild("CurtainRules"))
+local Remotes = EggGame:WaitForChild("Remotes")
+local TreeChopRemote = Remotes:WaitForChild("TreeChop")
+local TrainPopRemote = Remotes:FindFirstChild("TrainPop") or Remotes:WaitForChild("TrainPop", 10)
+local AxeShopRemote = Remotes:FindFirstChild("AxeShop")
+local UpgradeIncubatorRemote = Remotes:FindFirstChild("UpgradeIncubator")
+local TrainUpgradeRemote = Remotes:FindFirstChild("TrainUpgrade")
+local TrailRemote = Remotes:FindFirstChild("Trail")
+local MountShopRemote = Remotes:FindFirstChild("MountShop")
+local HatchEggRemote = Remotes:FindFirstChild("HatchEgg")
+local EquipBestPetsRemote = Remotes:FindFirstChild("EquipBestPets")
+
+local connections, threads, espObjects = {}, {}, {}
+local skipTrees = {}
+local cleanedUp = false
+local Library
+
+local function trackConn(c)
+    if c then table.insert(connections, c) end
+    return c
+end
+
+local function trackThread(fn)
+    local t = task.spawn(fn)
+    table.insert(threads, t)
+    return t
+end
+
+-- Build Zone, Fruit, and Mutation Dropdown Options
+local ZoneNameOptions = {}
+local ZoneNameToIndex = {}
+local FruitNameOptions = {}
+local FruitToZones = {}
+local fruitSeen = {}
+for idx, z in ipairs(TreesCfg.Zones) do
+    local zName = tostring(z.Name)
+    local fName = tostring(z.Fruit)
+    local rec = type(TreesCfg.recommendedForce) == "function" and TreesCfg.recommendedForce(idx) or z.Recommended
+    local recStr = (type(rec) == "number" and rec > 0 and GameCfg.formatNumber) and GameCfg.formatNumber(rec) or nil
+    local zLabel = recStr and string.format("โซน %d (%s) - %s", idx, recStr, zName) or string.format("โซน %d - %s", idx, zName)
+    table.insert(ZoneNameOptions, zLabel)
+    ZoneNameToIndex[zLabel] = idx
+    ZoneNameToIndex[zName] = idx
+    FruitToZones[fName] = FruitToZones[fName] or {}
+    FruitToZones[fName][idx] = true
+    if not fruitSeen[fName] then
+        fruitSeen[fName] = true
+        table.insert(FruitNameOptions, fName)
+    end
+end
+
+local MutationFilterOptions = { "Giant" }
+for _, m in ipairs(GameCfg.Mutations or {}) do
+    if type(m) == "table" and type(m.Name) == "string" and m.Name ~= "" and m.Name ~= "Normal" then
+        table.insert(MutationFilterOptions, m.Name)
+    end
+end
+
+local EggNameOptions = {}
+local EggNameToIndex = {}
+local EggKeyToIndex = {}
+for idx, e in ipairs(GameCfg.Eggs or {}) do
+    if type(e) == "table" and type(e.Name) == "string" then
+        table.insert(EggNameOptions, e.Name)
+        EggNameToIndex[e.Name] = idx
+        if type(e.Key) == "string" then
+            EggKeyToIndex[e.Key] = idx
+        end
+    end
+end
+if #EggNameOptions == 0 then
+    table.insert(EggNameOptions, "Ice Egg")
+    EggNameToIndex["Ice Egg"] = 6
+end
+
+local DefaultTargetEgg = EggNameToIndex["Quantum Egg"] and "Quantum Egg" or EggNameOptions[#EggNameOptions]
+local FeedSlotOptions = { "ตู้ 1", "ตู้ 2", "ตู้ 3", "ตู้ 4" }
+local FeedSlotLabelToNum = {
+    ["ตู้ 1"] = 1,
+    ["ตู้ 2"] = 2,
+    ["ตู้ 3"] = 3,
+    ["ตู้ 4"] = 4,
+}
+
+-- Build Cash-only Mount Rarity Tiers (strictly excludes Robux / GamePass mounts)
+local MountTierOptions = {}
+do
+    local cashTierSet = {}
+    for _, m in ipairs(MountsMod.List or {}) do
+        if type(m) == "table" and type(m.Price) == "number" and m.Price > 0 then
+            local isRobux = (type(m.Robux) == "number" and m.Robux > 0)
+                or (type(m.RobuxId) == "number" and m.RobuxId ~= 0)
+                or (type(m.PassId) == "number" and m.PassId ~= 0)
+            if not isRobux and type(m.Tier) == "string" and m.Tier ~= "" then
+                cashTierSet[m.Tier] = true
+            end
+        end
+    end
+    for _, tierName in ipairs(GameCfg.Tiers or { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret", "Supreme", "Celestial", "Cosmic" }) do
+        if cashTierSet[tierName] then
+            table.insert(MountTierOptions, tierName)
+        end
+    end
+end
+
+local State = {
+    -- Core AutoChop Settings
+    AutoChop = false,
+    OnlyMutated = false,
+
+    -- AutoTrain Settings (แท็บฝึกพลัง)
+    AutoTrain = false,
+    TrainMode = "เมื่อไม่มีต้นไม้ให้ตัด",
+    AutoTapTrainBoosts = true,
+
+    -- AutoUpgrade Settings (แท็บอัปเกรด)
+    AutoBuyAxe = false,
+    AutoUpgradeIncubator = false,
+    AutoUnlockIncubator = false,
+    AutoUpgradeTrain = false,
+    AutoBuyTrail = false,
+    AutoBuyMount = false,
+    MountBuyTiers = {},
+    OnlyBetterMount = true,
+    AutoEquipBoughtMount = true,
+
+    -- Incubators & Pen Settings (แท็บไข่และสัตว์เลี้ยง)
+    AutoFeed = false,
+    AutoTakeEggs = false,
+    FeedAt = 10,
+    FeedSlots = { [1] = true, [2] = true, [3] = true, [4] = true },
+    SlotTargetEgg = {
+        [1] = DefaultTargetEgg,
+        [2] = DefaultTargetEgg,
+        [3] = DefaultTargetEgg,
+        [4] = DefaultTargetEgg,
+    },
+    AutoPlaceEggs = false,
+    AutoHatch = false,
+    AutoEquipBestPets = false,
+
+    -- Target Filters (primary zone & fruit controls; empty = Auto by Force)
+    FilterZones = {},
+    FilterZoneNames = {},
+    AllowedFruits = {},
+    DisallowedFruits = {},
+    FilterMutations = {},
+
+    -- Helpers
+    AutoPickup = true,
+    PickupStrayFruits = false,
+    SmartPathAvoid = true,
+    AvoidTraps = true,
+    AutoEquipAxe = true,
+    EspMutated = false,
+
+    -- System
+    AntiAFK = true,
+    BoostFPS = true,
+
+    -- Runtime Telemetry
+    Status = "รอคำสั่ง",
+    ActiveZoneText = "-",
+    CurrentTarget = "ไม่มี",
+    TreesChopped = 0,
+    FruitsSecured = 0,
+}
+
+local function notify(title, content, duration)
+    if Library and type(Library.Notify) == "function" then
+        pcall(function()
+            Library:Notify({
+                Title = tostring(title),
+                Content = tostring(content),
+                Duration = duration or 3,
+            })
+        end)
+    end
+end
+
+local function getCharacter()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil, nil end
+    return char, char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+local function distXZ(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function getPlayerForce()
+    local f = LocalPlayer:GetAttribute("Force")
+    if type(f) ~= "number" or f ~= f then return 0 end
+    return f
+end
+
+local function isMutatedOrGiant(mutation, giant)
+    local hasMut = type(mutation) == "string" and mutation ~= "" and mutation ~= "Normal"
+    local hasGiant = type(giant) == "number" and giant > 0
+    return hasMut or hasGiant
+end
+
+local function estimateChopSeconds(health, maxHits)
+    local force = getPlayerForce()
+    local dmgPerHit = math.max(force, TreesCfg.Damage or 1)
+    local critFactor = 1 + (TreesCfg.CritChance or 0.1) * ((TreesCfg.CritMultiplier or 2) - 1)
+    local avgDmg = dmgPerHit * critFactor
+    local hits = math.ceil(math.max(1, health) / math.max(1, avgDmg))
+    if type(maxHits) == "number" and maxHits > 0 then
+        hits = math.min(hits, maxHits)
+    end
+    return hits * (TreesCfg.HitCooldown or 0.35)
+end
+
+local function getAutoBestZone()
+    local best = 1
+    local autoLimitSec = TreesCfg.RecommendSeconds or 30
+    for idx, z in ipairs(TreesCfg.Zones) do
+        local sec = estimateChopSeconds(z.Health, z.MaxHits)
+        if sec <= autoLimitSec then
+            best = idx
+        end
+    end
+    return best
+end
+
+local function normalizeMultiSet(opt)
+    local set = {}
+    if type(opt) == "table" then
+        for k, v in pairs(opt) do
+            if type(k) == "number" then
+                if type(v) == "string" and v ~= "" and v ~= "ไม่มี" and v ~= "None" then
+                    set[v] = true
+                end
+            elseif type(k) == "string" and v == true and k ~= "" and k ~= "ไม่มี" and k ~= "None" then
+                set[k] = true
+            end
+        end
+    elseif type(opt) == "string" and opt ~= "" and opt ~= "ไม่มี" and opt ~= "None" then
+        set[opt] = true
+    end
+    return set
+end
+
+local function hasAnyKey(tbl)
+    return type(tbl) == "table" and next(tbl) ~= nil
+end
+
+local function passesFruitFilter(fruitName)
+    local f = tostring(fruitName or "")
+    if hasAnyKey(State.DisallowedFruits) and State.DisallowedFruits[f] then
+        return false
+    end
+    if hasAnyKey(State.AllowedFruits) and not State.AllowedFruits[f] then
+        return false
+    end
+    return true
+end
+
+local function passesMutationFilter(mutation, giant)
+    local mutStr = type(mutation) == "string" and mutation or "Normal"
+    local giantNum = tonumber(giant) or 0
+
+    if State.OnlyMutated and not isMutatedOrGiant(mutStr, giantNum) then
+        return false
+    end
+
+    if hasAnyKey(State.FilterMutations) then
+        local matched = false
+        if State.FilterMutations["Giant"] and giantNum > 0 then
+            matched = true
+        end
+        if not matched and mutStr ~= "" and mutStr ~= "Normal" then
+            for wantedMut in pairs(State.FilterMutations) do
+                if wantedMut ~= "Giant" and (mutStr == wantedMut or string.find(mutStr, wantedMut, 1, true)) then
+                    matched = true
+                    break
+                end
+            end
+        end
+        if not matched then return false end
+    end
+
+    return true
+end
+
+local function passesZoneFilter(zoneIdx, maxZoneIdx)
+    if hasAnyKey(State.FilterZones) then
+        return State.FilterZones[zoneIdx] == true
+    end
+    -- If user picked AllowedFruits without picking a specific Zone, allow any zone that grows those fruits
+    if hasAnyKey(State.AllowedFruits) then
+        local zCfg = TreesCfg.Zones[zoneIdx]
+        if zCfg and State.AllowedFruits[tostring(zCfg.Fruit)] then
+            return true
+        end
+        return false
+    end
+    return zoneIdx <= maxZoneIdx
+end
+
+local function getEffectiveMaxZone()
+    if hasAnyKey(State.FilterZones) then
+        local highest = 1
+        for zIdx in pairs(State.FilterZones) do
+            if zIdx > highest then highest = zIdx end
+        end
+        return highest
+    end
+    if hasAnyKey(State.AllowedFruits) then
+        local highest = 1
+        for fName in pairs(State.AllowedFruits) do
+            local zSet = FruitToZones[fName]
+            if zSet then
+                for zIdx in pairs(zSet) do
+                    if zIdx > highest then highest = zIdx end
+                end
+            end
+        end
+        return highest
+    end
+    return getAutoBestZone()
+end
+
+local function getZoneGround(zoneIdx)
+    local lobby = Workspace:FindFirstChild("Lobby")
+    local treeZones = lobby and lobby:FindFirstChild("TreeZones")
+    if not treeZones then return nil end
+    local folder = treeZones:FindFirstChild("Zone" .. tostring(zoneIdx))
+    if not folder then
+        for _, child in ipairs(treeZones:GetChildren()) do
+            if child:GetAttribute("Zone") == zoneIdx then
+                folder = child
+                break
+            end
+        end
+    end
+    return folder and folder:FindFirstChild("Ground") or nil
+end
+
+local function getZoneMaxX(zoneIdx)
+    local g = getZoneGround(zoneIdx)
+    if g and g:IsA("BasePart") then
+        return g.Position.X + g.Size.X * 0.5
+    end
+    return 161 + math.max(0, zoneIdx - 1) * 56
+end
+
+local function getZoneCenterPos(zoneIdx)
+    local g = getZoneGround(zoneIdx)
+    if g and g:IsA("BasePart") then
+        return Vector3.new(g.Position.X, g.Position.Y + g.Size.Y * 0.5 + 3, 0)
+    end
+    if zoneIdx <= 1 then
+        return Vector3.new(127, 3, 0)
+    end
+    return Vector3.new(189 + (zoneIdx - 2) * 56, 3, 0)
+end
+
+--// Gentle Roblox StreamingEnabled Support (strictly rate-limited: max 1 anchor per 12s so Roblox NEVER freezes)
+local lastGlobalStreamAt = 0
+local streamRoundRobinIdx = 0
+local isStreamingZones = false
+
+local function getDesiredZoneIndices(maxZoneIdx)
+    local list = {}
+    if hasAnyKey(State.FilterZones) then
+        for zIdx in pairs(State.FilterZones) do
+            table.insert(list, zIdx)
+        end
+    elseif hasAnyKey(State.AllowedFruits) then
+        local seen = {}
+        for fName in pairs(State.AllowedFruits) do
+            local zSet = FruitToZones[fName]
+            if zSet then
+                for zIdx in pairs(zSet) do
+                    if not seen[zIdx] then
+                        seen[zIdx] = true
+                        table.insert(list, zIdx)
+                    end
+                end
+            end
+        end
+    else
+        table.insert(list, maxZoneIdx)
+    end
+    table.sort(list)
+    return list
+end
+
+local function ensureTargetZonesStreamed(maxZoneIdx)
+    if not Workspace.StreamingEnabled or isStreamingZones or cleanedUp then return false end
+    if type(LocalPlayer.RequestStreamAroundAsync) ~= "function" then return false end
+
+    local now = os.clock()
+    if now - lastGlobalStreamAt < 12 then return false end
+
+    local desired = getDesiredZoneIndices(maxZoneIdx)
+    if #desired == 0 then return false end
+
+    local streamedCounts = {}
+    for _, t in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if t:IsA("Model") and t.Parent then
+            local z = tonumber(t:GetAttribute("Zone")) or 0
+            if z > 0 then
+                streamedCounts[z] = (streamedCounts[z] or 0) + 1
+            end
+        end
+    end
+
+    -- Collect ONLY completely unloaded far zones (0 trees streamed), spaced >= 3 zones apart
+    local missingAnchors = {}
+    local lastZ = -999
+    for _, zIdx in ipairs(desired) do
+        if (streamedCounts[zIdx] or 0) == 0 and (zIdx - lastZ >= 3) then
+            table.insert(missingAnchors, zIdx)
+            lastZ = zIdx
+        end
+    end
+
+    if #missingAnchors == 0 then return false end
+
+    -- Pick ONLY ONE anchor per 12s cooldown so Roblox Streaming stays smooth and never hangs
+    streamRoundRobinIdx = (streamRoundRobinIdx % #missingAnchors) + 1
+    local anchorZ = missingAnchors[streamRoundRobinIdx]
+
+    isStreamingZones = true
+    lastGlobalStreamAt = os.clock()
+    pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, getZoneCenterPos(anchorZ), 1.5)
+    task.wait(0.12)
+    isStreamingZones = false
+    return true
+end
+
+local function getFruitScore(fruitName, mutation, giant)
+    local baseXP = 100
+    if type(GameCfg.fruit) == "function" then
+        local ok, info = pcall(GameCfg.fruit, fruitName)
+        if ok and type(info) == "table" and type(info.XP) == "number" then
+            baseXP = info.XP
+        end
+    end
+    local mutMult = 1
+    if type(GameCfg.fruitXPMultiplier) == "function" then
+        local ok, val = pcall(GameCfg.fruitXPMultiplier, mutation)
+        if ok and type(val) == "number" and val > 0 then
+            mutMult = val
+        end
+    end
+    local giantMult = 1
+    if type(GameCfg.giantScale) == "function" then
+        local ok, val = pcall(GameCfg.giantScale, giant or 0)
+        if ok and type(val) == "number" and val > 0 then
+            giantMult = val
+        end
+    end
+    return baseXP * mutMult * giantMult
+end
+
+local function isCurtainClosed()
+    local ok, res = pcall(function()
+        return CurtainRules:IsShutFor(LocalPlayer)
+    end)
+    if ok then return res == true end
+    return ReplicatedStorage.EggGame.Trees:GetAttribute("CurtainClosed") == true
+end
+
+local function getForestEntrancePos(refZ)
+    local z = math.clamp(refZ or 0, -38, 38)
+    local lobby = Workspace:FindFirstChild("Lobby")
+    local curtain = lobby and lobby:FindFirstChild("ForestCurtain")
+    if curtain then
+        local pos = curtain:GetPivot().Position
+        return Vector3.new(pos.X - 10, 3, z)
+    end
+    return Vector3.new(81, 3, z)
+end
+
+local function equipAxe()
+    local char, _, hum = getCharacter()
+    if not (char and hum) then return nil end
+
+    local held = char:FindFirstChildOfClass("Tool")
+    if held and (CollectionService:HasTag(held, "EggGameAxe") or held.Name == "Axe") then
+        return held
+    end
+
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, tool in ipairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") and (CollectionService:HasTag(tool, "EggGameAxe") or tool.Name == "Axe") then
+                pcall(function() hum:EquipTool(tool) end)
+                task.wait(0.08)
+                return tool
+            end
+        end
+    end
+    return nil
+end
+
+local function adjustForBearTraps(fromPos, goalPos)
+    if not State.AvoidTraps then return goalPos, false end
+    local trapsFolder = Workspace:FindFirstChild("Traps")
+    if not trapsFolder then return goalPos, false end
+
+    local dir = Vector3.new(goalPos.X - fromPos.X, 0, goalPos.Z - fromPos.Z)
+    local dist = dir.Magnitude
+    if dist < 2 then return goalPos, false end
+    local unit = dir.Unit
+    local right = Vector3.new(-unit.Z, 0, unit.X)
+
+    for _, trap in ipairs(trapsFolder:GetChildren()) do
+        if trap:IsA("Model") or trap:IsA("BasePart") then
+            local tPos = trap:GetPivot().Position
+            local rel = Vector3.new(tPos.X - fromPos.X, 0, tPos.Z - fromPos.Z)
+            local forward = rel:Dot(unit)
+            if forward > -1 and forward < math.min(dist, 12) then
+                local lateral = rel:Dot(right)
+                if math.abs(lateral) < 4.8 then
+                    local sideSign = lateral >= 0 and -1 or 1
+                    local steer = fromPos + unit * math.min(forward + 4, dist) + right * (sideSign * 7.5)
+                    steer = Vector3.new(steer.X, goalPos.Y, math.clamp(steer.Z, -54, 54))
+                    return steer, true
+                end
+            end
+        end
+    end
+    return goalPos, false
+end
+
+local function pickClearSidestep(hrpPos, destPos, sideSign)
+    local flatDir = Vector3.new(destPos.X - hrpPos.X, 0, destPos.Z - hrpPos.Z)
+    if flatDir.Magnitude < 0.2 then
+        flatDir = Vector3.new(1, 0, 0)
+    else
+        flatDir = flatDir.Unit
+    end
+    local perp = Vector3.new(-flatDir.Z, 0, flatDir.X) * (sideSign or 1)
+    local char = LocalPlayer.Character
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = char and { char } or {}
+
+    -- Probe left/right/diagonal to pick the direction with most open space (never modifies collisions)
+    local candidates = {
+        perp * 10 + flatDir * 4,
+        -perp * 10 + flatDir * 4,
+        perp * 12 - flatDir * 3,
+        -perp * 12 - flatDir * 3,
+    }
+    local origin = hrpPos + Vector3.new(0, 1.5, 0)
+    local bestOffset, bestClear = candidates[1], -1
+    for _, off in ipairs(candidates) do
+        local hit = Workspace:Raycast(origin, off, params)
+        local clearDist = hit and (hit.Position - origin).Magnitude or off.Magnitude
+        if clearDist > bestClear then
+            bestClear = clearDist
+            bestOffset = off
+        end
+    end
+    return Vector3.new(hrpPos.X + bestOffset.X, hrpPos.Y, hrpPos.Z + bestOffset.Z)
+end
+
+local function hasDirectLineClear(fromPos, toPos)
+    local flat = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+    local len = flat.Magnitude
+    if len <= 4 then return true end
+    local char = LocalPlayer.Character
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = char and { char } or {}
+    local origin = Vector3.new(fromPos.X, fromPos.Y + 1.6, fromPos.Z)
+    local probeLen = math.min(len - 2, 24)
+    local hit = Workspace:Raycast(origin, flat.Unit * probeLen, params)
+    return hit == nil
+end
+
+local function walkSegment(destPos, arriveRadius, shouldCancel, maxDuration)
+    local tStart = os.clock()
+    local lastCheckT = tStart
+    local _, hrp0 = getCharacter()
+    local lastCheckPos = hrp0 and hrp0.Position or destPos
+    local stuckCount = 0
+    local sideFlip = 1
+
+    while not cleanedUp do
+        if shouldCancel and shouldCancel() then return false end
+        if os.clock() - tStart > (maxDuration or 35) then return false end
+
+        local _, hrp, hum = getCharacter()
+        if not (hrp and hum and hum.Health > 0) then
+            task.wait(0.2)
+            return false
+        end
+
+        local flatDist = distXZ(hrp.Position, destPos)
+        if flatDist <= arriveRadius then
+            hum:MoveTo(hrp.Position)
+            return true
+        end
+
+        local stepGoal, nearTrap = adjustForBearTraps(hrp.Position, destPos)
+        hum:MoveTo(stepGoal)
+        if nearTrap and distXZ(hrp.Position, stepGoal) < 8 then
+            hum.Jump = true
+        end
+
+        local now = os.clock()
+        if now - lastCheckT >= 0.55 then
+            if distXZ(hrp.Position, lastCheckPos) < 1.3 then
+                stuckCount += 1
+                hum.Jump = true
+                if stuckCount >= 1 then
+                    sideFlip = -sideFlip
+                    local sidestep = pickClearSidestep(hrp.Position, destPos, sideFlip)
+                    hum:MoveTo(sidestep)
+                    task.wait(0.32)
+                end
+                if stuckCount >= 4 then
+                    return false
+                end
+            else
+                stuckCount = 0
+            end
+            lastCheckPos = hrp.Position
+            lastCheckT = now
+        end
+
+        task.wait(0.08)
+    end
+    return false
+end
+
+local function walkWithPathfinding(destPos, arriveRadius, shouldCancel, maxDuration)
+    arriveRadius = arriveRadius or 6
+    local tDeadline = os.clock() + (maxDuration or 40)
+
+    for attempt = 1, 3 do
+        if cleanedUp or (shouldCancel and shouldCancel()) or os.clock() >= tDeadline then
+            return false
+        end
+        local _, hrp, hum = getCharacter()
+        if not (hrp and hum and hum.Health > 0) then return false end
+        local curDist = distXZ(hrp.Position, destPos)
+        if curDist <= arriveRadius then return true end
+
+        -- Short unobstructed hop: walk straight for crisp responsiveness
+        if attempt == 1 and curDist <= 18 and hasDirectLineClear(hrp.Position, destPos) then
+            if walkSegment(destPos, arriveRadius, shouldCancel, math.min(12, tDeadline - os.clock())) then
+                return true
+            end
+        end
+
+        local path = PathfindingService:CreatePath({
+            AgentRadius = 3.2,
+            AgentHeight = 5.5,
+            AgentCanJump = true,
+            AgentCanClimb = false,
+            WaypointSpacing = 10,
+        })
+        local ok = pcall(function()
+            path:ComputeAsync(hrp.Position, destPos)
+        end)
+
+        if ok and path.Status == Enum.PathStatus.Success then
+            local waypoints = path:GetWaypoints()
+            local blocked = false
+            for i = 2, #waypoints do
+                if cleanedUp or (shouldCancel and shouldCancel()) or os.clock() >= tDeadline then
+                    return false
+                end
+                local wp = waypoints[i]
+                if wp.Action == Enum.PathWaypointAction.Jump then
+                    local _, _, h = getCharacter()
+                    if h then h.Jump = true end
+                end
+                local isLast = (i == #waypoints)
+                local segRadius = isLast and arriveRadius or 5.5
+                local segTime = math.min(isLast and 14 or 8, math.max(2, tDeadline - os.clock()))
+                if not walkSegment(wp.Position, segRadius, shouldCancel, segTime) then
+                    blocked = true
+                    break
+                end
+            end
+            local _, curHrp = getCharacter()
+            if curHrp and distXZ(curHrp.Position, destPos) <= arriveRadius + 1.5 then
+                return true
+            end
+            if not blocked then
+                return walkSegment(destPos, arriveRadius, shouldCancel, math.max(3, tDeadline - os.clock()))
+            end
+        else
+            -- Pathfinding unavailable (e.g. far unstreamed destination): steer cleanly with obstacle sidestep + jump
+            if walkSegment(destPos, arriveRadius, shouldCancel, math.max(4, (tDeadline - os.clock()) * 0.6)) then
+                return true
+            end
+        end
+    end
+
+    local _, finalHrp = getCharacter()
+    return finalHrp ~= nil and distXZ(finalHrp.Position, destPos) <= arriveRadius + 2
+end
+
+local function walkTo(targetPos, arriveRadius, shouldCancel)
+    arriveRadius = arriveRadius or 6
+    local _, hrp, hum = getCharacter()
+    if not (hrp and hum and hum.Health > 0) then return false end
+    if distXZ(hrp.Position, targetPos) <= arriveRadius then return true end
+
+    local startInForest = hrp.Position.X >= 88
+    local goalInForest = targetPos.X >= 88
+    local walkTimeout = math.max(40, math.ceil(distXZ(hrp.Position, targetPos) / 14) + 15)
+
+    -- Route cleanly through the forest entrance corridor when moving between Base/Lobby and Forest
+    if not startInForest and goalInForest then
+        local entrance = getForestEntrancePos(targetPos.Z)
+        if State.SmartPathAvoid then
+            walkWithPathfinding(entrance, 7, shouldCancel, 25)
+        else
+            walkSegment(entrance, 7, shouldCancel, 25)
+        end
+        if shouldCancel and shouldCancel() then return false end
+    elseif startInForest and not goalInForest then
+        local exitDoor = getForestEntrancePos(hrp.Position.Z)
+        if State.SmartPathAvoid then
+            walkWithPathfinding(exitDoor, 7, shouldCancel, 25)
+        else
+            walkSegment(exitDoor, 7, shouldCancel, 25)
+        end
+        if shouldCancel and shouldCancel() then return false end
+    end
+
+    if State.SmartPathAvoid then
+        return walkWithPathfinding(targetPos, arriveRadius, shouldCancel, walkTimeout)
+    end
+    return walkSegment(targetPos, arriveRadius, shouldCancel, walkTimeout)
+end
+
+local function isFarmActive()
+    return State.AutoChop == true
+end
+
+local function secureCarriedFruit()
+    if LocalPlayer:GetAttribute("CarriedFruit") == nil then return true end
+    local _, hrp = getCharacter()
+    if not hrp then return false end
+
+    State.Status = "กำลังเดินกลับไปเก็บผลไม้เข้ากระเป๋า..."
+    local safeExit = getForestEntrancePos(hrp.Position.Z)
+    local cancelFn = function()
+        return cleanedUp or not isFarmActive() or LocalPlayer:GetAttribute("CarriedFruit") == nil
+    end
+
+    walkTo(safeExit, 5, cancelFn)
+
+    -- Wait briefly at Lobby edge if still registering
+    local t0 = os.clock()
+    while not cleanedUp and isFarmActive() and LocalPlayer:GetAttribute("CarriedFruit") ~= nil and os.clock() - t0 < 4 do
+        local _, curHrp, curHum = getCharacter()
+        if curHrp and curHum then
+            local deeperLobby = Vector3.new(safeExit.X - 10, 3, math.clamp(curHrp.Position.Z, -35, 35))
+            curHum:MoveTo(deeperLobby)
+        end
+        task.wait(0.15)
+    end
+
+    if LocalPlayer:GetAttribute("CarriedFruit") == nil then
+        State.FruitsSecured += 1
+        return true
+    end
+    return false
+end
+
+local function isFruitEligible(fruitModel, maxX)
+    if not (fruitModel and fruitModel.Parent and fruitModel:IsA("Model")) then return false end
+    local onlyFor = fruitModel:GetAttribute("OnlyFor")
+    if onlyFor ~= nil and onlyFor ~= LocalPlayer.UserId then return false end
+
+    local prompt = fruitModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not (prompt and prompt.Enabled) then return false end
+
+    local pos = fruitModel:GetPivot().Position
+    if maxX and pos.X > maxX + 14 then return false end
+
+    local fName = fruitModel:GetAttribute("Fruit") or fruitModel.Name
+    if not passesFruitFilter(fName) then return false end
+
+    local mut = fruitModel:GetAttribute("Mutation")
+    local giant = fruitModel:GetAttribute("Giant")
+    if not passesMutationFilter(mut, giant) then return false end
+
+    return true
+end
+
+local function findDroppedFruitNear(originPos, expectedFruit, maxDist)
+    local gf = Workspace:FindFirstChild("GroundFruits")
+    if not gf then return nil end
+    maxDist = maxDist or 26
+
+    local bestFruit, bestScore = nil, -math.huge
+    for _, fruit in ipairs(gf:GetChildren()) do
+        if isFruitEligible(fruit, nil) then
+            local pos = fruit:GetPivot().Position
+            local d = distXZ(pos, originPos)
+            if d <= maxDist then
+                local fName = fruit:GetAttribute("Fruit") or fruit.Name
+                local mut = fruit:GetAttribute("Mutation") or "Normal"
+                local giant = fruit:GetAttribute("Giant") or 0
+                local xp = tonumber(fruit:GetAttribute("XP")) or getFruitScore(fName, mut, giant)
+                local matchBonus = (expectedFruit and fName == expectedFruit) and 4 or 1
+                local score = xp * matchBonus - d * 0.5
+                if score > bestScore then
+                    bestScore = score
+                    bestFruit = fruit
+                end
+            end
+        end
+    end
+    return bestFruit
+end
+
+local function findBestGroundFruit(maxZoneIdx, minXP)
+    local gf = Workspace:FindFirstChild("GroundFruits")
+    if not gf then return nil, 0 end
+    local _, hrp = getCharacter()
+    if not hrp then return nil, 0 end
+
+    local maxX = getZoneMaxX(maxZoneIdx)
+    local bestFruit, bestXP, bestDist = nil, -math.huge, math.huge
+
+    for _, fruit in ipairs(gf:GetChildren()) do
+        if isFruitEligible(fruit, maxX) then
+            local pos = fruit:GetPivot().Position
+            local fName = fruit:GetAttribute("Fruit") or fruit.Name
+            local mut = fruit:GetAttribute("Mutation") or "Normal"
+            local giant = fruit:GetAttribute("Giant") or 0
+            local xp = tonumber(fruit:GetAttribute("XP")) or getFruitScore(fName, mut, giant)
+            if not minXP or xp >= minXP then
+                local d = distXZ(hrp.Position, pos)
+                if xp > bestXP or (xp == bestXP and d < bestDist) then
+                    bestXP = xp
+                    bestDist = d
+                    bestFruit = fruit
+                end
+            end
+        end
+    end
+    return bestFruit, (bestFruit and bestXP or 0)
+end
+
+local function pickupGroundFruit(fruitModel)
+    if not (fruitModel and fruitModel.Parent) then return false end
+    local fName = fruitModel:GetAttribute("Fruit") or fruitModel.Name
+    local mut = fruitModel:GetAttribute("Mutation") or "Normal"
+    local giant = tonumber(fruitModel:GetAttribute("Giant")) or 0
+    local tag = ""
+    if mut ~= "Normal" and mut ~= "" then tag = mut .. " " end
+    if giant > 0 then tag = tag .. "ยักษ์ +" .. tostring(giant) .. "% " end
+    State.Status = "กำลังเก็บ " .. tag .. tostring(fName)
+
+    local pos = fruitModel:GetPivot().Position
+    local cancelFn = function()
+        return cleanedUp or not isFarmActive() or not fruitModel.Parent or LocalPlayer:GetAttribute("CarriedFruit") ~= nil or isCurtainClosed()
+    end
+
+    local arrived = walkTo(pos, 7.5, cancelFn)
+    if not arrived or not fruitModel.Parent then
+        return LocalPlayer:GetAttribute("CarriedFruit") ~= nil
+    end
+
+    local prompt = fruitModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not (prompt and prompt.Enabled) then return false end
+
+    local t0 = os.clock()
+    while not cleanedUp and isFarmActive() and fruitModel.Parent and LocalPlayer:GetAttribute("CarriedFruit") == nil and os.clock() - t0 < 3.5 do
+        if isCurtainClosed() then break end
+        if type(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, prompt)
+        else
+            pcall(function()
+                prompt:InputHoldBegin()
+                task.wait((prompt.HoldDuration or 0.5) + 0.08)
+                prompt:InputHoldEnd()
+            end)
+        end
+        task.wait(0.25)
+    end
+
+    return LocalPlayer:GetAttribute("CarriedFruit") ~= nil
+end
+
+local function pickBestTree(maxZoneIdx)
+    local _, hrp = getCharacter()
+    if not hrp then return nil, 0 end
+
+    local now = os.clock()
+    local bestTree = nil
+    local bestXP = -math.huge
+    local bestZone = -1
+    local bestHpRatio = 2
+    local bestDist = math.huge
+
+    for _, tree in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if tree:IsA("Model") and tree.Parent and tree:GetAttribute("State") == "Standing" then
+            local skipUntil = skipTrees[tree]
+            if not (skipUntil and now < skipUntil) then
+                local onlyFor = tree:GetAttribute("OnlyFor")
+                if onlyFor == nil or onlyFor == LocalPlayer.UserId then
+                    local z = tonumber(tree:GetAttribute("Zone")) or 1
+                    if passesZoneFilter(z, maxZoneIdx) then
+                        local zCfg = TreesCfg.Zones[z]
+                        local fName = tree:GetAttribute("Fruit") or (zCfg and zCfg.Fruit) or "Apple"
+                        local mut = tree:GetAttribute("Mutation") or "Normal"
+                        local giant = tonumber(tree:GetAttribute("Giant")) or 0
+                        if passesFruitFilter(fName) and passesMutationFilter(mut, giant) then
+                            local hp = tonumber(tree:GetAttribute("Health")) or 1
+                            local maxHp = tonumber(tree:GetAttribute("MaxHealth")) or hp
+                            local pos = tree:GetPivot().Position
+                            local d = distXZ(hrp.Position, pos)
+                            local xp = getFruitScore(fName, mut, giant)
+                            local hpRatio = maxHp > 0 and math.clamp(hp / maxHp, 0, 1) or 1
+
+                            -- Strict best-tree priority: highest Fruit XP -> highest Zone -> lower HP% -> closest
+                            local better = false
+                            if xp > bestXP * 1.001 then
+                                better = true
+                            elseif math.abs(xp - bestXP) <= bestXP * 0.001 then
+                                if z > bestZone then
+                                    better = true
+                                elseif z == bestZone then
+                                    if hpRatio < bestHpRatio - 0.05 then
+                                        better = true
+                                    elseif math.abs(hpRatio - bestHpRatio) <= 0.05 and d < bestDist then
+                                        better = true
+                                    end
+                                end
+                            end
+
+                            if better then
+                                bestTree = tree
+                                bestXP = xp
+                                bestZone = z
+                                bestHpRatio = hpRatio
+                                bestDist = d
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestTree, (bestTree and bestXP or 0)
+end
+
+local function formatTreeLabel(tree)
+    if not tree then return "ไม่มี" end
+    local z = tonumber(tree:GetAttribute("Zone")) or 1
+    local f = tostring(tree:GetAttribute("Fruit") or tree.Name)
+    local mut = tree:GetAttribute("Mutation")
+    local giant = tonumber(tree:GetAttribute("Giant")) or 0
+    local prefix = ""
+    if type(mut) == "string" and mut ~= "" and mut ~= "Normal" then
+        prefix = "[" .. mut .. "] "
+    end
+    if giant > 0 then
+        prefix = prefix .. "[ยักษ์ +" .. tostring(giant) .. "%] "
+    end
+    return string.format("โซน %d %s%s", z, prefix, f)
+end
+
+local function findStandingTreeNear(targetPos, maxDist)
+    local bestTree, bestD = nil, maxDist or 12
+    for _, t in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if t:IsA("Model") and t.Parent and t:GetAttribute("State") == "Standing" then
+            local onlyFor = t:GetAttribute("OnlyFor")
+            if onlyFor == nil or onlyFor == LocalPlayer.UserId then
+                local d = distXZ(t:GetPivot().Position, targetPos)
+                if d <= bestD then
+                    local z = tonumber(t:GetAttribute("Zone")) or 1
+                    local zCfg = TreesCfg.Zones[z]
+                    local fName = t:GetAttribute("Fruit") or (zCfg and zCfg.Fruit) or "Apple"
+                    local mut = t:GetAttribute("Mutation") or "Normal"
+                    local giant = tonumber(t:GetAttribute("Giant")) or 0
+                    if passesFruitFilter(fName) and passesMutationFilter(mut, giant) then
+                        bestD = d
+                        bestTree = t
+                    end
+                end
+            end
+        end
+    end
+    return bestTree
+end
+
+local function chopTargetTree(tree)
+    if not (tree and tree.Parent) then return false, nil end
+    local radius = tonumber(tree:GetAttribute("TrunkRadius")) or 2.4
+    local treePos = tree:GetPivot().Position
+    local reachDist = math.min((TreesCfg.Reach or 12) + radius - 2.5, radius + 5.5)
+
+    State.CurrentTarget = formatTreeLabel(tree)
+    State.Status = "กำลังเดินไปที่ " .. State.CurrentTarget
+
+    local walkCancel = function()
+        if cleanedUp or not isFarmActive() or LocalPlayer:GetAttribute("CarriedFruit") ~= nil or isCurtainClosed() then
+            return true
+        end
+        if tree.Parent then
+            return tree:GetAttribute("State") ~= "Standing"
+        end
+        -- Tree streamed out mid-walk; re-bind once back in range, and only cancel if right next to it (<=35 studs) and truly gone
+        local _, curHrp = getCharacter()
+        if curHrp then
+            local d = distXZ(curHrp.Position, treePos)
+            if d <= 95 then
+                local rebound = findStandingTreeNear(treePos, 14)
+                if rebound then
+                    tree = rebound
+                    return false
+                end
+                if d <= 35 then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local arrived = walkTo(treePos, reachDist, walkCancel)
+    if not arrived then return false, nil end
+
+    -- Re-acquire tree instance if Roblox streamed it out & back in while we walked from Base
+    if not tree.Parent then
+        tree = findStandingTreeNear(treePos, 14)
+        if not tree then return false, nil end
+        radius = tonumber(tree:GetAttribute("TrunkRadius")) or radius
+        treePos = tree:GetPivot().Position
+        State.CurrentTarget = formatTreeLabel(tree)
+    end
+
+    if not (tree.Parent and tree:GetAttribute("State") == "Standing") then return false, nil end
+
+    if State.AutoEquipAxe then
+        equipAxe()
+    end
+
+    State.Status = "กำลังตัด " .. State.CurrentTarget
+    local hitInterval = (TreesCfg.HitCooldown or 0.35) + 0.02
+
+    while not cleanedUp and isFarmActive() do
+        if isCurtainClosed() then return false, nil end
+        if LocalPlayer:GetAttribute("CarriedFruit") ~= nil then return false, nil end
+        if not tree.Parent or tree:GetAttribute("State") ~= "Standing" then
+            State.TreesChopped += 1
+            return true, treePos
+        end
+
+        local char, hrp, hum = getCharacter()
+        if not (char and hrp and hum and hum.Health > 0) then
+            return false, nil
+        end
+
+        -- Keep axe equipped and stay within reach
+        if State.AutoEquipAxe then
+            equipAxe()
+        end
+
+        local curDist = distXZ(hrp.Position, treePos)
+        if curDist > (TreesCfg.Reach or 12) + radius - 1.5 then
+            hum:MoveTo(treePos)
+            task.wait(0.15)
+        else
+            -- Face tree cleanly like TreeClient
+            local lookDir = Vector3.new(treePos.X - hrp.Position.X, 0, treePos.Z - hrp.Position.Z)
+            if lookDir.Magnitude > 0.5 then
+                hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + lookDir) * CFrame.Angles(0, -0.6108652381980153, 0)
+            end
+            pcall(function()
+                TreeChopRemote:FireServer(tree)
+            end)
+            task.wait(hitInterval)
+        end
+    end
+
+    return false, nil
+end
+
+--// AutoTrain Helpers (Training Log + Auto Tap Free Boosts x2/x5)
+local function getTrainingTargets()
+    local plot = ZonesMod.plotOf(LocalPlayer)
+    local base = plot and plot:FindFirstChild("Base")
+    local training = base and base:FindFirstChild("Training")
+    if not training then return nil, nil end
+    local log = training:FindFirstChild("TrainingLog")
+    local spot = training:FindFirstChild("TrainingSpot") or training:FindFirstChild("TrainingPad")
+    local logPos = (log and log:GetPivot().Position) or (spot and spot.Position)
+    if not logPos then return nil, nil end
+    local logRadius = (log and tonumber(log:GetAttribute("LogRadius"))) or 2.8
+    local standPos = Vector3.new(logPos.X - (logRadius + 1.4), 3, logPos.Z)
+    return standPos, logPos
+end
+
+local function findWantedMutatedTree(maxZoneIdx)
+    local _, hrp = getCharacter()
+    if not hrp then return nil end
+
+    local now = os.clock()
+    local bestTree, bestXP, bestDist = nil, -math.huge, math.huge
+
+    for _, tree in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if tree:IsA("Model") and tree.Parent and tree:GetAttribute("State") == "Standing" then
+            local skipUntil = skipTrees[tree]
+            if not (skipUntil and now < skipUntil) then
+                local onlyFor = tree:GetAttribute("OnlyFor")
+                if onlyFor == nil or onlyFor == LocalPlayer.UserId then
+                    local z = tonumber(tree:GetAttribute("Zone")) or 1
+                    if passesZoneFilter(z, maxZoneIdx) then
+                        local zCfg = TreesCfg.Zones[z]
+                        local fName = tree:GetAttribute("Fruit") or (zCfg and zCfg.Fruit) or "Apple"
+                        local mut = tree:GetAttribute("Mutation") or "Normal"
+                        local giant = tonumber(tree:GetAttribute("Giant")) or 0
+                        if isMutatedOrGiant(mut, giant) and passesFruitFilter(fName) and passesMutationFilter(mut, giant) then
+                            local xp = getFruitScore(fName, mut, giant)
+                            local d = distXZ(hrp.Position, tree:GetPivot().Position)
+                            if xp > bestXP or (xp == bestXP and d < bestDist) then
+                                bestXP = xp
+                                bestDist = d
+                                bestTree = tree
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestTree
+end
+
+local function findWantedMutatedGroundFruit(maxZoneIdx)
+    local gf = Workspace:FindFirstChild("GroundFruits")
+    if not gf then return nil end
+    local _, hrp = getCharacter()
+    if not hrp then return nil end
+
+    local maxX = getZoneMaxX(maxZoneIdx)
+    local bestFruit, bestXP = nil, -math.huge
+    for _, fruit in ipairs(gf:GetChildren()) do
+        if isFruitEligible(fruit, maxX) then
+            local mut = fruit:GetAttribute("Mutation") or "Normal"
+            local giant = tonumber(fruit:GetAttribute("Giant")) or 0
+            if isMutatedOrGiant(mut, giant) then
+                local fName = fruit:GetAttribute("Fruit") or fruit.Name
+                local xp = tonumber(fruit:GetAttribute("XP")) or getFruitScore(fName, mut, giant)
+                if xp > bestXP then
+                    bestXP = xp
+                    bestFruit = fruit
+                end
+            end
+        end
+    end
+    return bestFruit
+end
+
+local function shouldInterruptTraining(maxZoneIdx)
+    if not State.AutoChop or isCurtainClosed() then return false end
+    if State.OnlyMutated then
+        if findWantedMutatedTree(maxZoneIdx) ~= nil then return true end
+        if State.AutoPickup and State.PickupStrayFruits and findWantedMutatedGroundFruit(maxZoneIdx) ~= nil then
+            return true
+        end
+    end
+    if State.TrainMode == "เมื่อไม่มีต้นไม้ให้ตัด" then
+        if pickBestTree(maxZoneIdx) ~= nil then return true end
+    end
+    return false
+end
+
+local function standAndTrain(maxZoneIdx)
+    local standPos, logPos = getTrainingTargets()
+    if not standPos then
+        task.wait(0.6)
+        return
+    end
+
+    local _, hrp, hum = getCharacter()
+    if not (hrp and hum and hum.Health > 0) then
+        task.wait(0.3)
+        return
+    end
+
+    local isCurrentlyTraining = LocalPlayer:GetAttribute("Training") == true
+    if not isCurrentlyTraining and distXZ(hrp.Position, standPos) > 4.2 then
+        State.Status = "กำลังเดินไปขอนไม้ฝึกพลัง..."
+        local arrived = walkTo(standPos, 3.0, function()
+            return cleanedUp
+                or not State.AutoTrain
+                or LocalPlayer:GetAttribute("CarriedFruit") ~= nil
+                or shouldInterruptTraining(maxZoneIdx)
+        end)
+        if not arrived then return end
+        local _, curHrp, curHum = getCharacter()
+        if curHrp and curHum then
+            curHum:MoveTo(curHrp.Position)
+        end
+    end
+
+    if State.AutoEquipAxe then
+        equipAxe()
+    end
+
+    State.Status = "กำลังฝึกฟันขอนไม้..."
+    task.wait(0.4)
+end
+
+-- Auto tap free training boost bubbles (x1.7, x2, red x5, etc.) - NEVER clicks paid Robux Price bubbles
+local tappedPopFrames = setmetatable({}, { __mode = "k" })
+local lastGuiTapAt = 0
+
+local function isFreeTrainPop(popFrame)
+    if not (popFrame and popFrame.Parent and popFrame.Name == "Pop") then return false end
+    -- Paid Robux bubbles always contain a "Price" Frame (PricePill) or Robux icon/R$ text
+    if popFrame:FindFirstChild("Price", true) ~= nil then return false end
+    for _, d in ipairs(popFrame:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local txt = d.Text or ""
+            if string.find(txt, "\u{E002}", 1, true) or string.find(txt, "R$", 1, true) or string.find(txt, "Robux", 1, true) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function tapTrainPopFrame(popFrame)
+    if cleanedUp or not State.AutoTapTrainBoosts then return end
+    if not popFrame or tappedPopFrames[popFrame] then return end
+    tappedPopFrames[popFrame] = true
+
+    task.spawn(function()
+        task.wait(0.18 + math.random() * 0.1)
+        if cleanedUp or not State.AutoTapTrainBoosts then return end
+        if not (popFrame and popFrame.Parent) then return end
+        if not isFreeTrainPop(popFrame) then return end
+
+        local btn = popFrame:FindFirstChild("Button") or popFrame:FindFirstChildWhichIsA("TextButton", true)
+        if not (btn and btn:IsA("GuiButton") and btn.Interactable) then return end
+
+        lastGuiTapAt = os.clock()
+        if type(firesignal) == "function" then
+            pcall(firesignal, btn.Activated)
+        elseif type(getconnections) == "function" then
+            pcall(function()
+                for _, conn in ipairs(getconnections(btn.Activated)) do
+                    if conn.Function then conn.Function() end
+                end
+            end)
+        end
+    end)
+end
+
+local hookedTrainPopsGui = nil
+local function watchTrainPopsGui(gui)
+    if not gui or hookedTrainPopsGui == gui then return end
+    hookedTrainPopsGui = gui
+    for _, child in ipairs(gui:GetChildren()) do
+        if child.Name == "Pop" then
+            tapTrainPopFrame(child)
+        end
+    end
+    trackConn(gui.ChildAdded:Connect(function(child)
+        if cleanedUp or not State.AutoTapTrainBoosts then return end
+        if child.Name == "Pop" then
+            tapTrainPopFrame(child)
+        end
+    end))
+end
+
+trackThread(function()
+    while not cleanedUp do
+        local tp = PlayerGui:FindFirstChild("TrainPops")
+        if tp then
+            watchTrainPopsGui(tp)
+            if State.AutoTapTrainBoosts then
+                for _, child in ipairs(tp:GetChildren()) do
+                    if child.Name == "Pop" and not tappedPopFrames[child] then
+                        tapTrainPopFrame(child)
+                    end
+                end
+            end
+        end
+        task.wait(0.25)
+    end
+end)
+
+-- Remote fallback if TrainPops GUI is disabled or hidden in game settings
+if TrainPopRemote then
+    trackConn(TrainPopRemote.OnClientEvent:Connect(function(evType, popId, _mult, paidItem)
+        if cleanedUp or not State.AutoTapTrainBoosts then return end
+        if evType == "Show" and type(popId) == "number" and paidItem == nil then
+            local eventAt = os.clock()
+            task.delay(0.55, function()
+                if cleanedUp or not State.AutoTapTrainBoosts then return end
+                -- Only fire fallback if GUI button tap didn't already handle this pop
+                if lastGuiTapAt < eventAt then
+                    pcall(function()
+                        TrainPopRemote:FireServer(popId)
+                    end)
+                end
+            end)
+        end
+    end))
+end
+
+local function chopAndCollectTree(tree, maxZone)
+    local expectedFruit = tree:GetAttribute("Fruit")
+    local felled, felledPos = chopTargetTree(tree)
+    if felled and State.AutoPickup and not isCurtainClosed() then
+        State.Status = "กำลังรอผลไม้ตกจากต้น..."
+        local waitT = os.clock()
+        local dropped = nil
+        while not cleanedUp and isFarmActive() and os.clock() - waitT < 2.2 do
+            dropped = findDroppedFruitNear(felledPos, expectedFruit, 28)
+            if dropped then break end
+            task.wait(0.12)
+        end
+        if dropped and pickupGroundFruit(dropped) then
+            secureCarriedFruit()
+        end
+    end
+end
+
+--// Incubators & Pen Helpers (Auto Feed / Take Egg per Slot 1-4 / Auto Place Eggs / Auto Hatch / Auto Equip Best Pets)
+local function isFeedSlotEnabled(slot)
+    return State.FeedSlots[slot] == true
+end
+
+local function getSlotTargetIndex(slot)
+    local name = State.SlotTargetEgg[slot] or DefaultTargetEgg
+    return EggNameToIndex[name] or #EggNameOptions
+end
+
+local function getInventoryFruits()
+    local list = {}
+    local function scan(container)
+        if not container then return end
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") and type(tool:GetAttribute("Fruit")) == "string" and tool:GetAttribute("GiantEggId") == nil then
+                table.insert(list, tool)
+            end
+        end
+    end
+    scan(LocalPlayer.Character)
+    scan(LocalPlayer:FindFirstChild("Backpack"))
+    return list
+end
+
+local function getInventoryEggs()
+    local list = {}
+    local function scan(container)
+        if not container then return end
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") and type(tool:GetAttribute("EggTier")) == "string" then
+                local tierKey = tool:GetAttribute("EggTier")
+                local tierIdx = EggKeyToIndex[tierKey] or 0
+                local mut = tool:GetAttribute("EggMutation")
+                local giant = tonumber(tool:GetAttribute("EggGiant")) or 0
+                local bonus = (isMutatedOrGiant(mut, giant) and 100 or 0) + (giant > 0 and (giant / 100) or 0)
+                table.insert(list, { tool = tool, score = tierIdx * 1000 + bonus, tierIdx = tierIdx })
+            end
+        end
+    end
+    scan(LocalPlayer.Character)
+    scan(LocalPlayer:FindFirstChild("Backpack"))
+    table.sort(list, function(a, b) return a.score > b.score end)
+    return list
+end
+
+local function getPenEggsList()
+    local raw = LocalPlayer:GetAttribute("PenEggs")
+    if type(raw) ~= "string" or raw == "" then return {} end
+    local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+    if ok and type(decoded) == "table" then return decoded end
+    return {}
+end
+
+local function getOwnedIncubators()
+    local plot = ZonesMod.plotOf(LocalPlayer)
+    local folder = plot and plot:FindFirstChild("Incubators")
+    local list = {}
+    if not folder then return list end
+
+    for _, inc in ipairs(folder:GetChildren()) do
+        if inc:IsA("Model") and inc:GetAttribute("OwnerUserId") == LocalPlayer.UserId and inc:GetAttribute("Locked") ~= true then
+            local slot = tonumber(inc:GetAttribute("Slot"))
+            if slot then
+                local ep = inc:FindFirstChild("EggPrompt", true)
+                local pPos = nil
+                if ep and ep.Parent then
+                    if ep.Parent:IsA("Attachment") then
+                        pPos = ep.Parent.WorldPosition
+                    elseif ep.Parent:IsA("BasePart") then
+                        pPos = ep.Parent.Position
+                    end
+                end
+                if not pPos then
+                    local cf = ZonesMod.incubatorCFrame(plot, slot)
+                    pPos = cf and cf.Position or inc:GetPivot().Position
+                end
+                local tierKey = inc:GetAttribute("EggTier")
+                local tierIdx = (type(tierKey) == "string" and EggKeyToIndex[tierKey]) or 0
+                table.insert(list, {
+                    model = inc,
+                    slot = slot,
+                    eggInside = inc:GetAttribute("EggInside") == true,
+                    tierKey = tierKey,
+                    tierIdx = tierIdx,
+                    prompt = ep,
+                    pos = pPos,
+                })
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.slot < b.slot end)
+    return list
+end
+
+local function triggerPromptSafe(prompt)
+    if not (prompt and prompt.Parent) then return false end
+    if type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, prompt)
+        return true
+    end
+    pcall(function()
+        prompt:InputHoldBegin()
+        task.wait((prompt.HoldDuration or 0) + 0.08)
+        prompt:InputHoldEnd()
+    end)
+    return true
+end
+
+local function findIncubatorReadyToTake()
+    for _, inc in ipairs(getOwnedIncubators()) do
+        if isFeedSlotEnabled(inc.slot) and inc.eggInside and inc.tierIdx >= getSlotTargetIndex(inc.slot) and inc.prompt then
+            return inc
+        end
+    end
+    return nil
+end
+
+local function findIncubatorToFeed()
+    for _, inc in ipairs(getOwnedIncubators()) do
+        if isFeedSlotEnabled(inc.slot) and inc.eggInside and inc.tierIdx < getSlotTargetIndex(inc.slot) and inc.prompt then
+            return inc
+        end
+    end
+    return nil
+end
+
+local function needsAutoFeedOrTake()
+    if State.AutoTakeEggs and findIncubatorReadyToTake() ~= nil then
+        return true
+    end
+    if State.AutoFeed then
+        local fruits = getInventoryFruits()
+        if #fruits >= (tonumber(State.FeedAt) or 10) and findIncubatorToFeed() ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function takeEggFromIncubator(inc)
+    if not State.AutoTakeEggs then return false end
+    if not (inc and inc.model and inc.model.Parent and inc.prompt) then return false end
+    State.Status = "กำลังเก็บไข่จากตู้ฟักไข่ #" .. tostring(inc.slot)
+
+    local arrived = walkTo(inc.pos, 7.5, function()
+        return cleanedUp or not State.AutoTakeEggs or not inc.model.Parent or inc.model:GetAttribute("EggInside") ~= true
+    end)
+    if not arrived then return false end
+
+    -- Must NOT hold a Fruit tool so EggPrompt switches to "Take egg"
+    local char, _, hum = getCharacter()
+    if char and hum then
+        local held = char:FindFirstChildOfClass("Tool")
+        if held and type(held:GetAttribute("Fruit")) == "string" then
+            pcall(function() hum:UnequipTools() end)
+        end
+    end
+
+    -- Wait for IncubatorClient to enable "Take egg" (Config.TakeEggAfterFeed = 1s)
+    local t0 = os.clock()
+    while not cleanedUp and State.AutoTakeEggs and inc.model.Parent and inc.model:GetAttribute("EggInside") == true and os.clock() - t0 < 4.5 do
+        if inc.prompt.Enabled and string.find(string.lower(inc.prompt.ActionText or ""), "take", 1, true) then
+            triggerPromptSafe(inc.prompt)
+            task.wait(0.45)
+        else
+            task.wait(0.18)
+        end
+    end
+    return inc.model:GetAttribute("EggInside") ~= true
+end
+
+local function runAutoFeedAndTake()
+    -- 1. ONLY take eggs if user explicitly enabled AutoTakeEggs!
+    if State.AutoTakeEggs then
+        local readyInc = findIncubatorReadyToTake()
+        if readyInc then
+            takeEggFromIncubator(readyInc)
+            return true
+        end
+    end
+
+    -- 2. Feed fruits when AutoFeed is ON and fruit count >= FeedAt (NEVER takes eggs!)
+    if not State.AutoFeed then return false end
+    local fruits = getInventoryFruits()
+    if #fruits < (tonumber(State.FeedAt) or 10) then return false end
+
+    local totalFed = 0
+    while not cleanedUp and State.AutoFeed and totalFed < 60 do
+        if #getInventoryFruits() == 0 then break end
+
+        local inc = findIncubatorToFeed()
+        if not inc then break end
+
+        local slotTargetIdx = getSlotTargetIndex(inc.slot)
+        State.Status = "กำลังเดินไปให้อาหารไข่ตู้ #" .. tostring(inc.slot)
+        local arrived = walkTo(inc.pos, 7.5, function()
+            return cleanedUp or not State.AutoFeed or not inc.model.Parent or not isFeedSlotEnabled(inc.slot)
+        end)
+        if not arrived then break end
+
+        -- Feed fruits to this slot until out of fruits or this slot reaches its own target egg
+        while not cleanedUp and State.AutoFeed and inc.model.Parent and isFeedSlotEnabled(inc.slot) and totalFed < 60 do
+            local curKey = inc.model:GetAttribute("EggTier")
+            local curIdx = (type(curKey) == "string" and EggKeyToIndex[curKey]) or 0
+            if inc.model:GetAttribute("EggInside") ~= true then break end
+            if curIdx >= slotTargetIdx then
+                if State.AutoTakeEggs then
+                    takeEggFromIncubator(inc)
+                end
+                break
+            end
+
+            local curFruits = getInventoryFruits()
+            if #curFruits == 0 then break end
+            local fruitTool = curFruits[1]
+
+            local char, _, hum = getCharacter()
+            if not (char and hum) then break end
+            pcall(function() hum:EquipTool(fruitTool) end)
+
+            -- Wait briefly for IncubatorClient to switch EggPrompt to "Feed ..." (HoldDuration == 0)
+            local waitPrompt = os.clock()
+            while not cleanedUp and State.AutoFeed and os.clock() - waitPrompt < 1.2 do
+                if inc.prompt.Enabled and inc.prompt.HoldDuration == 0 and string.find(string.lower(inc.prompt.ActionText or ""), "feed", 1, true) then
+                    break
+                end
+                task.wait(0.08)
+            end
+
+            -- Quadruple safety check: MUST still be holding a Fruit + Prompt says "Feed" + HoldDuration == 0!
+            local heldNow = char:FindFirstChildOfClass("Tool")
+            local holdingFruit = heldNow ~= nil and type(heldNow:GetAttribute("Fruit")) == "string"
+            if holdingFruit and inc.prompt.Enabled and inc.prompt.HoldDuration == 0 and string.find(string.lower(inc.prompt.ActionText or ""), "feed", 1, true) then
+                triggerPromptSafe(inc.prompt)
+                totalFed += 1
+                task.wait(0.28)
+            else
+                task.wait(0.2)
+                break
+            end
+        end
+    end
+
+    -- Only take after feeding if AutoTakeEggs is explicitly enabled
+    if State.AutoTakeEggs then
+        local readyAfter = findIncubatorReadyToTake()
+        if readyAfter then
+            takeEggFromIncubator(readyAfter)
+        end
+    end
+    return true
+end
+
+local function getPenStandPos()
+    local plot = ZonesMod.plotOf(LocalPlayer)
+    if not plot then return nil, nil end
+    local pen = ZonesMod.pen(plot)
+    if pen and pen.frame then
+        local cf = BaseLayout.at(pen.frame, (pen.x1 + pen.x2) * 0.5, (pen.d1 + pen.d2) * 0.5, 0)
+        return plot, Vector3.new(cf.Position.X, 3, cf.Position.Z)
+    end
+    local plate = plot:FindFirstChild("Plate")
+    if plate and plate:IsA("BasePart") then
+        return plot, Vector3.new(plate.Position.X, 3, plate.Position.Z)
+    end
+    return plot, nil
+end
+
+local function needsAutoPlaceEggs()
+    if not State.AutoPlaceEggs then return false end
+    local penMax = tonumber(GameCfg.PenEggsMax) or 4
+    if #getPenEggsList() >= penMax then return false end
+    return #getInventoryEggs() > 0
+end
+
+local function runAutoPlaceEggs()
+    if not needsAutoPlaceEggs() then return false end
+    local plot, penPos = getPenStandPos()
+    if not (plot and penPos) then return false end
+
+    State.Status = "กำลังเดินไปวางไข่ในคอกสัตว์..."
+    local arrived = walkTo(penPos, 6.0, function()
+        return cleanedUp or not State.AutoPlaceEggs or not needsAutoPlaceEggs()
+    end)
+    if not arrived then return false end
+
+    local penMax = tonumber(GameCfg.PenEggsMax) or 4
+    local attempts = 0
+    while not cleanedUp and State.AutoPlaceEggs and attempts < 6 do
+        attempts += 1
+        if #getPenEggsList() >= penMax then break end
+        local eggs = getInventoryEggs()
+        if #eggs == 0 then break end
+
+        local bestEgg = eggs[1].tool
+        local _, hrp, hum = getCharacter()
+        if not (hrp and hum) then break end
+        if not ZonesMod.isInPen(plot, hrp.Position) then
+            walkSegment(penPos, 4.0, function() return cleanedUp or not State.AutoPlaceEggs end, 10)
+        end
+
+        local beforeCount = #getPenEggsList()
+        pcall(function() hum:EquipTool(bestEgg) end)
+        task.wait(0.22)
+        pcall(function() bestEgg:Activate() end)
+        task.wait(0.45)
+
+        if #getPenEggsList() <= beforeCount and bestEgg.Parent == LocalPlayer.Character then
+            -- Retry once via Activate
+            pcall(function() bestEgg:Activate() end)
+            task.wait(0.35)
+        end
+    end
+    return true
+end
+
+-- Background Auto Hatch + Auto Equip Best Pets (works remotely from anywhere!)
+local lastEquipBestAt = 0
+local function triggerEquipBestPets()
+    if cleanedUp or not State.AutoEquipBestPets then return end
+    if os.clock() - lastEquipBestAt < 2.2 then return end
+    local rem = EquipBestPetsRemote or Remotes:FindFirstChild("EquipBestPets")
+    if rem and rem:IsA("RemoteEvent") then
+        EquipBestPetsRemote = rem
+        lastEquipBestAt = os.clock()
+        pcall(function() rem:FireServer() end)
+    end
+end
+
+local prevPenEggCount = #getPenEggsList()
+trackConn(LocalPlayer:GetAttributeChangedSignal("PenEggs"):Connect(function()
+    if cleanedUp then return end
+    local curCount = #getPenEggsList()
+    if State.AutoEquipBestPets and curCount < prevPenEggCount then
+        task.delay(1.2, triggerEquipBestPets)
+    end
+    prevPenEggCount = curCount
+end))
+
+trackThread(function()
+    while not cleanedUp do
+        if State.AutoHatch then
+            local rem = HatchEggRemote or Remotes:FindFirstChild("HatchEgg")
+            if rem and rem:IsA("RemoteEvent") then
+                HatchEggRemote = rem
+                local nowServer = Workspace:GetServerTimeNow()
+                local hatchedAny = false
+                for _, egg in ipairs(getPenEggsList()) do
+                    if type(egg) == "table" and egg.Id ~= nil and type(egg.ReadyAt) == "number" and nowServer >= egg.ReadyAt then
+                        pcall(function() rem:FireServer(egg.Id) end)
+                        hatchedAny = true
+                        task.wait(0.25)
+                    end
+                end
+                if hatchedAny and State.AutoEquipBestPets then
+                    task.delay(1.2, triggerEquipBestPets)
+                end
+            end
+        end
+        task.wait(0.75)
+    end
+end)
+
+--// Main AutoChop, AutoTrain, AutoFeed & AutoPlaceEggs Coordinator Loop
+trackThread(function()
+    while not cleanedUp do
+        if not State.AutoChop and not State.AutoTrain and not State.AutoFeed and not State.AutoTakeEggs and not State.AutoPlaceEggs then
+            State.Status = "รอคำสั่ง"
+            State.CurrentTarget = "ไม่มี"
+            task.wait(0.25)
+        else
+            local ok, err = pcall(function()
+                local maxZone = getEffectiveMaxZone()
+                local zInfo = TreesCfg.Zones[maxZone]
+                State.ActiveZoneText = string.format("โซน %d (%s)", maxZone, zInfo and zInfo.Name or "?")
+
+                -- 0. If carrying a fruit while AutoChop is ON, secure it past ForestCurtain first
+                if State.AutoChop and LocalPlayer:GetAttribute("CarriedFruit") ~= nil then
+                    secureCarriedFruit()
+                    return
+                end
+
+                -- 0.5. Auto Feed / Take Incubator Eggs & Auto Place Eggs in Pen
+                if needsAutoFeedOrTake() then
+                    runAutoFeedAndTake()
+                    return
+                end
+                if needsAutoPlaceEggs() then
+                    runAutoPlaceEggs()
+                    return
+                end
+
+                -- If neither AutoChop nor AutoTrain is enabled, idle cleanly waiting for Feed/Place triggers
+                if not State.AutoChop and not State.AutoTrain then
+                    task.wait(0.4)
+                    return
+                end
+
+                -- 1. If AutoChop is OFF and AutoTrain is ON: NEVER chop trees, ONLY stand at your Training Log!
+                if not State.AutoChop and State.AutoTrain then
+                    standAndTrain(maxZone)
+                    return
+                end
+
+                -- 2. If already carrying a fruit (while AutoChop is ON), walk back past ForestCurtain to secure it
+                if LocalPlayer:GetAttribute("CarriedFruit") ~= nil then
+                    secureCarriedFruit()
+                    return
+                end
+
+                -- 3. Both AutoChop & AutoTrain ON in "ฝึกตลอดเวลา" mode: train continuously, pause only for wanted mutation if OnlyMutated is enabled
+                if State.AutoTrain and State.TrainMode == "ฝึกตลอดเวลา" then
+                    if State.OnlyMutated and not isCurtainClosed() then
+                        local mutTree = findWantedMutatedTree(maxZone)
+                        if not mutTree and Workspace.StreamingEnabled then
+                            if ensureTargetZonesStreamed(maxZone) then
+                                mutTree = findWantedMutatedTree(maxZone)
+                            end
+                        end
+                        if mutTree then
+                            chopAndCollectTree(mutTree, maxZone)
+                            return
+                        end
+                        if State.AutoPickup and State.PickupStrayFruits then
+                            local mutFruit = findWantedMutatedGroundFruit(maxZone)
+                            if mutFruit and pickupGroundFruit(mutFruit) then
+                                secureCarriedFruit()
+                                return
+                            end
+                        end
+                    end
+                    standAndTrain(maxZone)
+                    return
+                end
+
+                -- 4. Forest Curtain closed: train if AutoTrain is ON, else wait at entrance
+                if isCurtainClosed() then
+                    if State.AutoTrain then
+                        standAndTrain(maxZone)
+                        return
+                    end
+                    State.Status = "รอม่านป่าเปิด..."
+                    State.CurrentTarget = "ไม่มี"
+                    local _, hrp = getCharacter()
+                    if hrp and hrp.Position.X > 88 then
+                        walkTo(getForestEntrancePos(hrp.Position.Z), 5, function()
+                            return cleanedUp or not State.AutoChop or not isCurtainClosed()
+                        end)
+                    end
+                    task.wait(0.5)
+                    return
+                end
+
+                -- 5. Always pick the BEST standing tree FIRST (stream far target zones if none visible yet)
+                local tree, bestTreeXP = pickBestTree(maxZone)
+                if not tree and Workspace.StreamingEnabled then
+                    if ensureTargetZonesStreamed(maxZone) then
+                        tree, bestTreeXP = pickBestTree(maxZone)
+                    end
+                end
+
+                -- Optional: grab stray ground fruit if enabled & worth >= best tree
+                if State.AutoPickup and State.PickupStrayFruits then
+                    local strayFruit = findBestGroundFruit(maxZone, tree and bestTreeXP or nil)
+                    if strayFruit then
+                        if pickupGroundFruit(strayFruit) then
+                            secureCarriedFruit()
+                            return
+                        end
+                    end
+                end
+
+                -- 6. Chop the best standing tree, or fall back to training if nothing to chop
+                if tree then
+                    chopAndCollectTree(tree, maxZone)
+                elseif State.AutoTrain then
+                    standAndTrain(maxZone)
+                else
+                    State.CurrentTarget = "ไม่มี"
+                    State.Status = State.OnlyMutated
+                        and string.format("กำลังหาต้นกลายพันธุ์/ยักษ์ (โซน 1-%d)...", maxZone)
+                        or string.format("รอต้นไม้เกิดใหม่ (โซน %d)...", maxZone)
+                    local centerPos = getZoneCenterPos(maxZone)
+                    local _, hrp = getCharacter()
+                    if hrp and distXZ(hrp.Position, centerPos) > 16 then
+                        walkTo(centerPos, 12, function()
+                            return cleanedUp or not State.AutoChop or isCurtainClosed() or pickBestTree(maxZone) ~= nil
+                        end)
+                    else
+                        task.wait(0.5)
+                    end
+                end
+            end)
+
+            if not ok then
+                State.Status = "ผิดพลาด: " .. tostring(err)
+                task.wait(1)
+            end
+        end
+    end
+end)
+
+--// Mutated / Giant Tree ESP
+local function clearAllEsp()
+    for obj, bundle in pairs(espObjects) do
+        if bundle.hl then pcall(function() bundle.hl:Destroy() end) end
+        if bundle.bb then pcall(function() bundle.bb:Destroy() end) end
+        espObjects[obj] = nil
+    end
+end
+
+trackThread(function()
+    while not cleanedUp do
+        if not State.EspMutated then
+            if next(espObjects) ~= nil then clearAllEsp() end
+            task.wait(0.6)
+        else
+            local active = {}
+            for _, tree in ipairs(CollectionService:GetTagged("FruitTree")) do
+                if tree:IsA("Model") and tree.Parent and tree:GetAttribute("State") == "Standing" then
+                    local mut = tree:GetAttribute("Mutation")
+                    local giant = tonumber(tree:GetAttribute("Giant")) or 0
+                    if isMutatedOrGiant(mut, giant) then
+                        active[tree] = true
+                        if not espObjects[tree] then
+                            local hl = Instance.new("Highlight")
+                            hl.FillColor = (giant > 0) and Color3.fromRGB(255, 165, 45) or Color3.fromRGB(165, 95, 255)
+                            hl.FillTransparency = 0.65
+                            hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                            hl.Adornee = tree
+                            hl.Parent = CoreGui
+
+                            local bb = Instance.new("BillboardGui")
+                            bb.Size = UDim2.fromOffset(180, 34)
+                            bb.StudsOffsetWorldSpace = Vector3.new(0, 14, 0)
+                            bb.AlwaysOnTop = true
+                            bb.MaxDistance = 400
+                            bb.Adornee = tree.PrimaryPart or tree:FindFirstChildWhichIsA("BasePart", true)
+                            bb.Parent = CoreGui
+
+                            local lbl = Instance.new("TextLabel")
+                            lbl.Size = UDim2.fromScale(1, 1)
+                            lbl.BackgroundTransparency = 1
+                            lbl.Font = Enum.Font.GothamBold
+                            lbl.TextSize = 13
+                            lbl.TextColor3 = Color3.fromRGB(255, 235, 130)
+                            lbl.TextStrokeTransparency = 0.2
+                            lbl.Text = formatTreeLabel(tree)
+                            lbl.Parent = bb
+
+                            espObjects[tree] = { hl = hl, bb = bb }
+                        end
+                    end
+                end
+            end
+            for obj, bundle in pairs(espObjects) do
+                if not active[obj] or not obj.Parent then
+                    if bundle.hl then pcall(function() bundle.hl:Destroy() end) end
+                    if bundle.bb then pcall(function() bundle.bb:Destroy() end) end
+                    espObjects[obj] = nil
+                end
+            end
+            task.wait(0.8)
+        end
+    end
+end)
+
+--// Anti-AFK (กันเตะ 20 นาที ทั้ง PC และ Delta มือถือ) & Potato Graphics (ปรับภาพกาก)
+local antiAfkConn = nil
+local function performAntiAfkPulse()
+    pcall(function()
+        VirtualUser:CaptureController()
+        local cam = Workspace.CurrentCamera
+        if cam then
+            VirtualUser:Button2Down(Vector2.new(0, 0), cam.CFrame)
+            task.wait(0.08)
+            VirtualUser:Button2Up(Vector2.new(0, 0), cam.CFrame)
+        end
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end
+
+local function disableOtherIdledConnections()
+    if type(getconnections) ~= "function" then return end
+    pcall(function()
+        for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+            if conn and conn ~= antiAfkConn and type(conn.Disable) == "function" then
+                pcall(function() conn:Disable() end)
+            end
+        end
+    end)
+end
+
+antiAfkConn = trackConn(LocalPlayer.Idled:Connect(function()
+    if cleanedUp or not State.AntiAFK then return end
+    performAntiAfkPulse()
+end))
+
+-- Periodic 10-minute keep-alive pulse so 20-minute AFK kick never triggers on PC or Mobile
+trackThread(function()
+    task.wait(2)
+    if State.AntiAFK and not cleanedUp then
+        disableOtherIdledConnections()
+    end
+    while not cleanedUp do
+        local waited = 0
+        while not cleanedUp and waited < 600 do
+            task.wait(5)
+            waited += 5
+        end
+        if not cleanedUp and State.AntiAFK then
+            disableOtherIdledConnections()
+            performAntiAfkPulse()
+        end
+    end
+end)
+
+local origShadows = Lighting.GlobalShadows
+local origFogEnd = Lighting.FogEnd
+local origDiffScale = Lighting.EnvironmentDiffuseScale
+local origSpecScale = Lighting.EnvironmentSpecularScale
+local potatoAddedConn = nil
+local potatoApplied = false
+
+local function applyPotatoToObject(obj)
+    if not (obj and obj.Parent) then return end
+    if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") then
+        pcall(function() obj.Enabled = false end)
+    elseif obj:IsA("Texture") then
+        pcall(function() obj.Transparency = 1 end)
+    elseif obj:IsA("BasePart") and not obj:IsA("Terrain") then
+        pcall(function()
+            obj.CastShadow = false
+            obj.Reflectance = 0
+            if obj.Material ~= Enum.Material.SmoothPlastic and obj.Material ~= Enum.Material.Plastic then
+                obj.Material = Enum.Material.SmoothPlastic
+            end
+        end)
+    elseif obj:IsA("SurfaceAppearance") then
+        pcall(function() obj:Destroy() end)
+    end
+end
+
+local function setBoostFPS(enabled)
+    if enabled then
+        potatoApplied = true
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 9e9
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
+            for _, v in ipairs(Lighting:GetDescendants()) do
+                if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("Clouds") then
+                    pcall(function() v.Enabled = false end)
+                end
+            end
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        end)
+        pcall(function()
+            local terrain = Workspace:FindFirstChildOfClass("Terrain")
+            if terrain then
+                terrain.WaterWaveSize = 0
+                terrain.WaterWaveSpeed = 0
+                terrain.WaterReflectance = 0
+                terrain.WaterTransparency = 0
+                pcall(function() terrain.Decoration = false end)
+            end
+        end)
+
+        -- Chunked scan so turning on Potato Graphics never freezes Delta Mobile
+        trackThread(function()
+            local descendants = Workspace:GetDescendants()
+            for i = 1, #descendants do
+                if cleanedUp or not State.BoostFPS then return end
+                applyPotatoToObject(descendants[i])
+                if i % 350 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+
+        if not potatoAddedConn then
+            potatoAddedConn = trackConn(Workspace.DescendantAdded:Connect(function(obj)
+                if cleanedUp or not State.BoostFPS then return end
+                applyPotatoToObject(obj)
+            end))
+        end
+    else
+        potatoApplied = false
+        if potatoAddedConn then
+            pcall(function() potatoAddedConn:Disconnect() end)
+            potatoAddedConn = nil
+        end
+        pcall(function()
+            Lighting.GlobalShadows = origShadows
+            Lighting.FogEnd = origFogEnd
+            Lighting.EnvironmentDiffuseScale = origDiffScale
+            Lighting.EnvironmentSpecularScale = origSpecScale
+            for _, v in ipairs(Lighting:GetDescendants()) do
+                if v:IsA("PostEffect") or v:IsA("Atmosphere") or v:IsA("Clouds") then
+                    pcall(function() v.Enabled = true end)
+                end
+            end
+        end)
+    end
+end
+
+--// Support S UI
+Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/shoppp-eng/keyT/refs/heads/main/raw"))()
+Library:SetDefaultTheme("Nebula")
+
+local Window = Library:CreateWindow({
+    Name = "Support S",
+    Icon = "rbxassetid://100350749665453",
+    LoadingTitle = "Support S",
+    LoadingSubtitle = "ตัดต้นไม้และปลูกไข่ v3.9",
+    ToggleUIKeybind = "RightControl",
+    ConfigurationSaving = { Enabled = true, FolderName = "Support S", FileName = "ChopATreeConfig" },
+    ToggleButton = { Platform = "Mobile" },
+    Home = {
+        Title = "Support S  ||  ตัดต้นไม้และปลูกไข่",
+        Tier = "รุ่นตัดไม้อัตโนมัติ",
+        Discord = "https://discord.gg/Hhq5BVkSQ",
+        Website = "https://discord.gg/Hhq5BVkSQ",
+        Features = false,
+        Stats = { "Players", "Session", "FPS", "Ping" },
+    },
+})
+
+local hookedGuiTrees = {}
+
+local function styleGuiDescendant(desc)
+    if not desc then return end
+    if desc:IsA("GuiObject") then
+        pcall(function() desc.AutoLocalize = false end)
+    end
+    if desc:IsA("GuiButton") and (desc.Name == "Popout" or desc.Name == "Collapse" or desc.Name == "Chevron") then
+        pcall(function() desc.Visible = false end)
+    end
+    if (desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox")) and not desc:GetAttribute("_SupportSFontScaled") then
+        pcall(function()
+            if not desc.TextScaled and desc.TextSize > 0 and desc.TextSize <= 16 then
+                desc:SetAttribute("_SupportSFontScaled", true)
+                local boost = (desc.Size.Y.Scale == 0 and desc.Size.Y.Offset > 0 and desc.Size.Y.Offset <= 18) and 2 or 3
+                desc.TextSize = desc.TextSize + boost
+                -- ป้องกันสระภาษาไทยโดนตัดในบรรทัดหัวข้อที่เตี้ยกว่า 20px
+                if desc.Size.Y.Scale == 0 and desc.Size.Y.Offset > 0 and desc.Size.Y.Offset < 20 then
+                    desc.Size = UDim2.new(desc.Size.X.Scale, desc.Size.X.Offset, 0, 20)
+                end
+            end
+        end)
+    end
+end
+
+local function lockGuiTree(root)
+    if not root then return end
+    for _, desc in ipairs(root:GetDescendants()) do
+        styleGuiDescendant(desc)
+    end
+    if not hookedGuiTrees[root] then
+        hookedGuiTrees[root] = true
+        trackConn(root.DescendantAdded:Connect(function(desc)
+            if cleanedUp then return end
+            task.defer(styleGuiDescendant, desc)
+        end))
+    end
+end
+
+local function lockAllGroupboxes()
+    local roots = { CoreGui, PlayerGui }
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then table.insert(roots, 1, hui) end
+    end
+    for _, parent in ipairs(roots) do
+        for _, gui in ipairs(parent:GetChildren()) do
+            if gui:IsA("ScreenGui") and (string.find(gui.Name, "Support", 1, true) or string.find(gui.Name, "Nebula", 1, true) or string.find(gui.Name, "Rayfield", 1, true)) then
+                pcall(function() gui.AutoLocalize = false end)
+                lockGuiTree(gui)
+            end
+        end
+    end
+    if Library and type(Library.HideExtras) == "function" then pcall(function() Library:HideExtras() end) end
+end
+
+-- แท็บ 1: ตัดไม้อัตโนมัติ
+local FarmTab = Window:CreateTab({ Name = "ตัดไม้อัตโนมัติ", Icon = "axe" })
+local ChopBox = FarmTab:AddLeftGroupbox({ Name = "ตัดไม้อัตโนมัติ", Icon = "trees" })
+local MoveBox = FarmTab:AddLeftGroupbox({ Name = "การเคลื่อนที่", Icon = "footprints" })
+local FilterBox = FarmTab:AddRightGroupbox({ Name = "ตัวกรองเป้าหมาย", Icon = "target" })
+local StatusBox = FarmTab:AddRightGroupbox({ Name = "ตัวช่วย", Icon = "sparkles" })
+
+ChopBox:CreateToggle({
+    Name = "เปิดตัดไม้อัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoChop",
+    Callback = function(v)
+        State.AutoChop = v
+        if v then
+            table.clear(skipTrees)
+            notify("ตัดไม้อัตโนมัติ", "เปิดใช้งานแล้ว กำลังเดินไปตัดต้นไม้ที่ดีที่สุด!", 2.5)
+        else
+            State.Status = "รอคำสั่ง"
+            State.CurrentTarget = "ไม่มี"
+        end
+    end,
+})
+
+ChopBox:CreateToggle({
+    Name = "เฉพาะผลไม้กลายพันธุ์ / ยักษ์",
+    CurrentValue = false,
+    Flag = "OnlyMutated",
+    Callback = function(v)
+        State.OnlyMutated = v
+        table.clear(skipTrees)
+    end,
+})
+
+-- กล่องการเคลื่อนที่
+MoveBox:CreateToggle({
+    Name = "เดินหลบสิ่งกีดขวางอัตโนมัติ (ไม่ทะลุ)",
+    CurrentValue = true,
+    Flag = "SmartPathAvoid",
+    Callback = function(v)
+        State.SmartPathAvoid = v
+    end,
+})
+
+MoveBox:CreateToggle({
+    Name = "หลบกับดักหมี",
+    CurrentValue = true,
+    Flag = "AvoidTraps",
+    Callback = function(v) State.AvoidTraps = v end,
+})
+
+-- Target Filter Groupbox (ตัวกรองเป้าหมาย)
+FilterBox:CreateDropdown({
+    Name = "เลือกโซนที่จะตัด (โซน / พลังแนะนำ)",
+    Options = ZoneNameOptions,
+    CurrentOption = {},
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "FilterZones",
+    Callback = function(opt)
+        local names = normalizeMultiSet(opt)
+        local idxSet = {}
+        local nameList = {}
+        for zName in pairs(names) do
+            local idx = ZoneNameToIndex[zName] or tonumber(tostring(zName):match("โซน%s*(%d+)"))
+            if idx then
+                idxSet[idx] = true
+                table.insert(nameList, zName)
+            end
+        end
+        table.sort(nameList)
+        State.FilterZones = idxSet
+        State.FilterZoneNames = nameList
+        table.clear(skipTrees)
+    end,
+})
+
+FilterBox:CreateDropdown({
+    Name = "เลือกผลไม้ที่จะเก็บ",
+    Options = FruitNameOptions,
+    CurrentOption = {},
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "AllowedFruits",
+    Callback = function(opt)
+        State.AllowedFruits = normalizeMultiSet(opt)
+        table.clear(skipTrees)
+    end,
+})
+
+FilterBox:CreateDropdown({
+    Name = "ผลไม้ที่จะข้าม (ไม่ตัด/ไม่เก็บ)",
+    Options = FruitNameOptions,
+    CurrentOption = {},
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "DisallowedFruits",
+    Callback = function(opt)
+        State.DisallowedFruits = normalizeMultiSet(opt)
+        table.clear(skipTrees)
+    end,
+})
+
+FilterBox:CreateDropdown({
+    Name = "เลือกกลายพันธุ์ที่ต้องการ",
+    Options = MutationFilterOptions,
+    CurrentOption = {},
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "FilterMutations",
+    Callback = function(opt)
+        State.FilterMutations = normalizeMultiSet(opt)
+        table.clear(skipTrees)
+    end,
+})
+
+StatusBox:CreateToggle({
+    Name = "เก็บผลไม้และนำกลับอัตโนมัติ",
+    CurrentValue = true,
+    Flag = "AutoPickup",
+    Callback = function(v) State.AutoPickup = v end,
+})
+
+StatusBox:CreateToggle({
+    Name = "เก็บผลไม้ที่ตกอยู่บนพื้นด้วย",
+    CurrentValue = false,
+    Flag = "PickupStrayFruits",
+    Callback = function(v) State.PickupStrayFruits = v end,
+})
+
+StatusBox:CreateToggle({
+    Name = "ถือขวานอัตโนมัติ",
+    CurrentValue = true,
+    Flag = "AutoEquipAxe",
+    Callback = function(v) State.AutoEquipAxe = v end,
+})
+
+StatusBox:CreateToggle({
+    Name = "มองทะลุต้นไม้กลายพันธุ์ / ยักษ์ (ESP)",
+    CurrentValue = false,
+    Flag = "EspMutated",
+    Callback = function(v) State.EspMutated = v end,
+})
+
+-- แท็บ 2: ฝึกพลัง (แยกเมนูใหม่)
+local TrainTab = Window:CreateTab({ Name = "ฝึกพลัง", Icon = "zap" })
+local TrainBox = TrainTab:AddLeftGroupbox({ Name = "ฝึกฟันขอนไม้อัตโนมัติ", Icon = "hammer" })
+
+TrainBox:CreateToggle({
+    Name = "เปิดฝึกฟันขอนไม้อัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoTrain",
+    Callback = function(v)
+        State.AutoTrain = v
+        if v then
+            notify("ฝึกพลัง", "เปิดฝึกฟันขอนไม้อัตโนมัติแล้ว!", 2.5)
+        end
+    end,
+})
+
+TrainBox:CreateDropdown({
+    Name = "โหมดการฝึก",
+    Options = { "เมื่อไม่มีต้นไม้ให้ตัด", "ฝึกตลอดเวลา" },
+    CurrentOption = { "เมื่อไม่มีต้นไม้ให้ตัด" },
+    MultipleOptions = false,
+    AllowNone = false,
+    Flag = "TrainMode",
+    Callback = function(opt)
+        State.TrainMode = type(opt) == "table" and opt[1] or opt
+    end,
+})
+
+TrainBox:CreateToggle({
+    Name = "กดรับบูสต์ฝึกอัตโนมัติ (x2 / x5)",
+    CurrentValue = true,
+    Flag = "AutoTapTrainBoosts",
+    Callback = function(v) State.AutoTapTrainBoosts = v end,
+})
+
+--// AutoUpgrade System (AxeShop / UpgradeIncubator / Unlock Incubator / TrainUpgrade - NEVER Robux)
+local function getPlayerCash()
+    local wallet = LocalPlayer:FindFirstChild("Wallet")
+    local cashObj = wallet and wallet:FindFirstChild("Cash")
+    if cashObj and (cashObj:IsA("IntValue") or cashObj:IsA("NumberValue")) then
+        return cashObj.Value
+    end
+    return 0
+end
+
+local function fmtCash(n)
+    if type(GameCfg.formatCash) == "function" then
+        local ok, s = pcall(GameCfg.formatCash, n)
+        if ok and s then return tostring(s) end
+    end
+    if type(GameCfg.formatNumber) == "function" then
+        local ok, s = pcall(GameCfg.formatNumber, n)
+        if ok and s then return "$" .. tostring(s) end
+    end
+    return "$" .. tostring(math.floor(tonumber(n) or 0))
+end
+
+local function collectPlotUpgradeSigns()
+    local plot = ZonesMod.plotOf(LocalPlayer)
+    local incSigns = {}
+    local trainSign = nil
+    if not plot then return incSigns, nil end
+
+    for _, desc in ipairs(plot:GetDescendants()) do
+        if desc:IsA("Model") and desc:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+            local price = desc:GetAttribute("Price")
+            if type(price) == "number" then
+                local kind = desc:GetAttribute("Kind")
+                if kind == "Training" then
+                    trainSign = {
+                        model = desc,
+                        price = price,
+                        level = tonumber(desc:GetAttribute("Level")) or 0,
+                    }
+                elseif kind ~= "Pen" then
+                    local slot = desc:GetAttribute("Slot")
+                    if slot ~= nil then
+                        table.insert(incSigns, {
+                            model = desc,
+                            slot = slot,
+                            price = price,
+                            locked = desc:GetAttribute("Locked") == true,
+                            level = tonumber(desc:GetAttribute("Level")) or 0,
+                        })
+                    end
+                end
+            end
+        end
+    end
+    table.sort(incSigns, function(a, b)
+        return (tonumber(a.slot) or 99) < (tonumber(b.slot) or 99)
+    end)
+    return incSigns, trainSign
+end
+
+local function tryAutoBuyAxe()
+    local axeList = GameCfg.Axes and GameCfg.Axes.List
+    if type(axeList) ~= "table" or #axeList == 0 then return end
+    local rem = AxeShopRemote or Remotes:FindFirstChild("AxeShop")
+    if not (rem and rem:IsA("RemoteFunction")) then return end
+    AxeShopRemote = rem
+
+    local curLv = math.clamp(math.floor(tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0), 0, #axeList)
+    local nextIdx = curLv + 1
+    local nextAxe = axeList[nextIdx]
+    if not nextAxe then return end
+
+    local pts = tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0
+    local price = tonumber(nextAxe.Price) or math.huge
+    if pts >= price then
+        local ok, bought = pcall(function()
+            return rem:InvokeServer("Buy", nextIdx)
+        end)
+        if ok and bought == true then
+            task.wait(0.15)
+            pcall(function()
+                rem:InvokeServer("Equip", nextIdx)
+            end)
+            notify("ซื้อขวานอัตโนมัติ", "ซื้อและสวมใส่ " .. tostring(nextAxe.Name or ("Axe #" .. nextIdx)) .. " แล้ว!", 3)
+        end
+    end
+end
+
+local function tryAutoUpgradeIncubators(incSigns)
+    if not (State.AutoUpgradeIncubator or State.AutoUnlockIncubator) then return end
+    local rem = UpgradeIncubatorRemote or Remotes:FindFirstChild("UpgradeIncubator")
+    if not (rem and rem:IsA("RemoteEvent")) then return end
+    UpgradeIncubatorRemote = rem
+
+    local cash = getPlayerCash()
+    local candidates = {}
+    for _, s in ipairs(incSigns) do
+        if s.price >= 0 then
+            if (not s.locked and State.AutoUpgradeIncubator) or (s.locked and State.AutoUnlockIncubator) then
+                table.insert(candidates, s)
+            end
+        end
+    end
+    if #candidates == 0 then return end
+
+    -- Cheapest first (matches UI behavior)
+    table.sort(candidates, function(a, b)
+        if a.price ~= b.price then return a.price < b.price end
+        return (tonumber(a.slot) or 0) < (tonumber(b.slot) or 0)
+    end)
+
+    local best = candidates[1]
+    if best and cash >= best.price then
+        -- Never pass 2nd `true` arg (that triggers Robux)
+        pcall(function()
+            rem:FireServer(best.slot)
+        end)
+    end
+end
+
+local function tryAutoUpgradeTrain(trainSign)
+    if not State.AutoUpgradeTrain or not trainSign then return end
+    if trainSign.price < 0 then return end
+    local rem = TrainUpgradeRemote or Remotes:FindFirstChild("TrainUpgrade")
+    if not (rem and rem:IsA("RemoteEvent")) then return end
+    TrainUpgradeRemote = rem
+
+    if getPlayerCash() >= trainSign.price then
+        -- Never pass `true` arg (that triggers Robux)
+        pcall(function()
+            rem:FireServer()
+        end)
+    end
+end
+
+local function getOwnedTrailsSet()
+    local set = {}
+    local raw = LocalPlayer:GetAttribute("Trails")
+    if type(raw) == "string" and raw ~= "" then
+        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(decoded) == "table" then
+            for _, k in ipairs(decoded) do
+                if type(k) == "string" then set[k] = true end
+            end
+        end
+    end
+    return set
+end
+
+local function getTrailSummary()
+    local trails = SharedCfg.Trails or {}
+    local owned = getOwnedTrailsSet()
+    local bestOwned = nil
+    local bestBoost = -1
+    for _, t in ipairs(trails) do
+        if type(t) == "table" and owned[t.Key] then
+            local b = tonumber(t.Boost) or 0
+            if b > bestBoost then
+                bestBoost = b
+                bestOwned = t
+            end
+        end
+    end
+
+    local nextBetter = nil
+    local bestAffordable = nil
+    local cash = getPlayerCash()
+    for _, t in ipairs(trails) do
+        if type(t) == "table" and not owned[t.Key] then
+            local b = tonumber(t.Boost) or 0
+            local p = tonumber(t.Price)
+            if p and p > 0 and b > bestBoost then
+                if not nextBetter or b < (tonumber(nextBetter.Boost) or math.huge) then
+                    nextBetter = t
+                end
+                if cash >= p and (not bestAffordable or b > (tonumber(bestAffordable.Boost) or -1)) then
+                    bestAffordable = t
+                end
+            end
+        end
+    end
+    return bestOwned, nextBetter, bestAffordable
+end
+
+local function tryAutoBuyTrail()
+    if not State.AutoBuyTrail then return end
+    local rem = TrailRemote or Remotes:FindFirstChild("Trail")
+    if not (rem and rem:IsA("RemoteEvent")) then return end
+    TrailRemote = rem
+
+    local _, _, bestAffordable = getTrailSummary()
+    if bestAffordable and bestAffordable.Key then
+        pcall(function() rem:FireServer("buy", bestAffordable.Key) end)
+        task.wait(0.2)
+        pcall(function() rem:FireServer("wear", bestAffordable.Key) end)
+        notify("อัปเกรดสปีดอัตโนมัติ", string.format("ซื้อและใส่ %s Trail (+%d%% Speed) แล้ว!", tostring(bestAffordable.Key), math.round((tonumber(bestAffordable.Boost) or 0) * 100)), 3)
+    end
+end
+
+--// Cash-Only Mount Shop Helpers (NEVER touches Robux / GamePass mounts!)
+local function isCashOnlyMount(m)
+    if type(m) ~= "table" or type(m.Key) ~= "string" then return false end
+    if type(m.Robux) == "number" and m.Robux > 0 then return false end
+    if type(m.RobuxId) == "number" and m.RobuxId ~= 0 then return false end
+    if type(m.PassId) == "number" and m.PassId ~= 0 then return false end
+    local price = tonumber(m.Price)
+    if not price or price <= 0 then return false end
+    if type(MountsMod.shopPrice) == "function" then
+        local ok, sp = pcall(MountsMod.shopPrice, m.Key)
+        if not ok or type(sp) ~= "number" or sp <= 0 then return false end
+    end
+    return true
+end
+
+local function getOwnedMountsSet()
+    local set = {}
+    local raw = LocalPlayer:GetAttribute("MountsOwned")
+    if type(raw) == "string" then
+        for key in string.gmatch(raw, "[^,]+") do
+            set[key] = true
+        end
+    end
+    return set
+end
+
+local function getBestOwnedMountBonus(ownedSet)
+    local best = 1
+    for key in pairs(ownedSet) do
+        local m = MountsMod.byKey and MountsMod.byKey[key]
+        if m and tonumber(m.Bonus) and tonumber(m.Bonus) > best then
+            best = tonumber(m.Bonus)
+        end
+    end
+    local attrBonus = tonumber(LocalPlayer:GetAttribute("MountBonus")) or 1
+    return math.max(best, attrBonus)
+end
+
+local function getCurrentMountShopKeys()
+    local nowServer = Workspace:GetServerTimeNow()
+    local lobby = Workspace:FindFirstChild("Lobby")
+    local stall = lobby and lobby:FindFirstChild("MountShop")
+    local rem = MountShopRemote or Remotes:FindFirstChild("MountShop")
+
+    for _, holder in ipairs({ stall, rem }) do
+        if holder then
+            local onSaleStr = holder:GetAttribute("OnSale")
+            local nextChange = holder:GetAttribute("NextChangeAt")
+            if type(onSaleStr) == "string" and type(nextChange) == "number" and nowServer < nextChange then
+                local keys = {}
+                for k in string.gmatch(onSaleStr, "[^,]+") do
+                    if MountsMod.byKey and MountsMod.byKey[k] then
+                        table.insert(keys, k)
+                    end
+                end
+                if #keys > 0 then
+                    return keys, nextChange
+                end
+            end
+        end
+    end
+
+    if type(MountsMod.currentShopSet) == "function" then
+        local ok, keys, nextChange = pcall(MountsMod.currentShopSet, nowServer)
+        if ok and type(keys) == "table" then
+            return keys, nextChange
+        end
+    end
+    return {}, nil
+end
+
+local function tryAutoBuyMount()
+    if not State.AutoBuyMount then return end
+    local rem = MountShopRemote or Remotes:FindFirstChild("MountShop")
+    if not (rem and rem:IsA("RemoteFunction")) then return end
+    MountShopRemote = rem
+
+    local keys = getCurrentMountShopKeys()
+    if #keys == 0 then return end
+
+    local owned = getOwnedMountsSet()
+    local bestOwnedBonus = getBestOwnedMountBonus(owned)
+    local cash = getPlayerCash()
+    local filterByTier = hasAnyKey(State.MountBuyTiers)
+
+    local bestCandidate = nil
+    for _, key in ipairs(keys) do
+        local m = MountsMod.byKey and MountsMod.byKey[key]
+        if m and not owned[key] and isCashOnlyMount(m) then
+            local tierOk = (not filterByTier) or (State.MountBuyTiers[m.Tier] == true)
+            local bonus = tonumber(m.Bonus) or 1
+            local betterOk = (not State.OnlyBetterMount) or (bonus > bestOwnedBonus)
+            if tierOk and betterOk then
+                local okP, price = pcall(MountsMod.shopPrice, key)
+                price = (okP and type(price) == "number" and price > 0) and price or tonumber(m.Price)
+                if price and price > 0 and cash >= price then
+                    if not bestCandidate or bonus > (tonumber(bestCandidate.Bonus) or 0) then
+                        bestCandidate = m
+                    end
+                end
+            end
+        end
+    end
+
+    if bestCandidate then
+        local ok, bought = pcall(function()
+            return rem:InvokeServer("Buy", bestCandidate.Key)
+        end)
+        if ok and bought == true then
+            if State.AutoEquipBoughtMount then
+                task.wait(0.15)
+                pcall(function() rem:InvokeServer("Equip", bestCandidate.Key) end)
+            end
+            local dName = bestCandidate.DisplayName or bestCandidate.Key
+            notify("ซื้อสัตว์ขี่อัตโนมัติ", string.format("ซื้อ %s [%s] (x%g Strength) แล้ว!", tostring(dName), tostring(bestCandidate.Tier), tonumber(bestCandidate.Bonus) or 1), 3)
+        end
+    end
+end
+
+-- แท็บ 3: อัปเกรด (แยกเมนูใหม่)
+local UpgradeTab = Window:CreateTab({ Name = "อัปเกรด", Icon = "wrench" })
+local UpgradeBox = UpgradeTab:AddLeftGroupbox({ Name = "อัปเกรดอัตโนมัติ", Icon = "sparkles" })
+local MountBox = UpgradeTab:AddRightGroupbox({ Name = "ซื้อสัตว์ขี่อัตโนมัติ (เงินในเกมเท่านั้น)", Icon = "crown" })
+
+UpgradeBox:CreateToggle({
+    Name = "ซื้อขวานอัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoBuyAxe",
+    Callback = function(v) State.AutoBuyAxe = v end,
+})
+
+local lblAxeInfo = UpgradeBox:CreateLabel("ขวาน: กำลังโหลด...")
+
+UpgradeBox:CreateToggle({
+    Name = "อัปเกรดสปีดอัตโนมัติ (Speed Trails)",
+    CurrentValue = false,
+    Flag = "AutoBuyTrail",
+    Callback = function(v) State.AutoBuyTrail = v end,
+})
+
+local lblTrailInfo = UpgradeBox:CreateLabel("สปีด: กำลังโหลด...")
+
+UpgradeBox:CreateToggle({
+    Name = "อัปเกรดตู้ฟักไข่อัตโนมัติ (ราคาถูกสุดก่อน)",
+    CurrentValue = false,
+    Flag = "AutoUpgradeIncubator",
+    Callback = function(v) State.AutoUpgradeIncubator = v end,
+})
+
+UpgradeBox:CreateToggle({
+    Name = "ปลดล็อกช่องตู้ฟักไข่ใหม่ด้วย",
+    CurrentValue = false,
+    Flag = "AutoUnlockIncubator",
+    Callback = function(v) State.AutoUnlockIncubator = v end,
+})
+
+UpgradeBox:CreateToggle({
+    Name = "อัปเกรดขอนไม้ฝึกพลังอัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoUpgradeTrain",
+    Callback = function(v) State.AutoUpgradeTrain = v end,
+})
+
+local lblIncInfo = UpgradeBox:CreateLabel("ตู้ฟักไข่: กำลังโหลด...")
+
+-- กล่องซื้อสัตว์ขี่ (ฝั่งขวาแท็บอัปเกรด)
+MountBox:CreateToggle({
+    Name = "เปิดซื้อสัตว์ขี่อัตโนมัติ (เฉพาะเงินในเกม)",
+    CurrentValue = false,
+    Flag = "AutoBuyMount",
+    Callback = function(v) State.AutoBuyMount = v end,
+})
+
+MountBox:CreateDropdown({
+    Name = "เลือกระดับสัตว์ขี่ที่จะซื้อ",
+    Options = MountTierOptions,
+    CurrentOption = {},
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "MountBuyTiers",
+    Callback = function(opt)
+        State.MountBuyTiers = normalizeMultiSet(opt)
+    end,
+})
+
+MountBox:CreateToggle({
+    Name = "ซื้อเฉพาะตัวที่แรงกว่าตัวที่มีอยู่",
+    CurrentValue = true,
+    Flag = "OnlyBetterMount",
+    Callback = function(v) State.OnlyBetterMount = v end,
+})
+
+MountBox:CreateToggle({
+    Name = "สวมใส่ตัวใหม่ทันทีหลังซื้อ",
+    CurrentValue = true,
+    Flag = "AutoEquipBoughtMount",
+    Callback = function(v) State.AutoEquipBoughtMount = v end,
+})
+
+local lblMountShopInfo = MountBox:CreateLabel("ร้านสัตว์ขี่ (เงินในเกม): กำลังโหลด...")
+
+-- AutoUpgrade worker + live Axe / Speed Trail / Incubator / Mount Shop info updater
+trackThread(function()
+    local lastAxeTry = 0
+    local lastMountTry = 0
+    while not cleanedUp do
+        local ok = pcall(function()
+            local incSigns, trainSign = collectPlotUpgradeSigns()
+
+            -- Update live Axe info label
+            local axeList = GameCfg.Axes and GameCfg.Axes.List or {}
+            local curLv = math.clamp(math.floor(tonumber(LocalPlayer:GetAttribute("AxeLevel")) or 0), 0, #axeList)
+            local pts = math.floor(tonumber(LocalPlayer:GetAttribute("TimePoints")) or 0)
+            local curAxe = curLv > 0 and axeList[curLv] or nil
+            local curName = curAxe and string.format("%s (x%g)", tostring(curAxe.Name), tonumber(curAxe.Bonus) or 1) or "ขวานเริ่มต้น (x1)"
+            local nextAxe = axeList[curLv + 1]
+            local axeText
+            if nextAxe then
+                axeText = string.format("%s | ถัดไป: %s %d/%d แต้ม", curName, tostring(nextAxe.Name), pts, tonumber(nextAxe.Price) or 0)
+            else
+                axeText = curName .. " | ระดับสูงสุดแล้ว"
+            end
+            if lblAxeInfo and lblAxeInfo.Set then
+                pcall(function() lblAxeInfo:Set(axeText) end)
+            end
+
+            -- Update live Speed Trail info label
+            local bestTrail, nextTrail = getTrailSummary()
+            local curTrailTxt = bestTrail
+                and string.format("%s (+%d%%)", tostring(bestTrail.Key), math.round((tonumber(bestTrail.Boost) or 0) * 100))
+                or "ยังไม่มี"
+            local trailText
+            if nextTrail then
+                trailText = string.format("สปีด: %s | ถัดไป: %s (+%d%%) %s", curTrailTxt, tostring(nextTrail.Key), math.round((tonumber(nextTrail.Boost) or 0) * 100), fmtCash(nextTrail.Price))
+            else
+                trailText = "สปีด: " .. curTrailTxt .. " | ระดับสูงสุดแล้ว"
+            end
+            if lblTrailInfo and lblTrailInfo.Set then
+                pcall(function() lblTrailInfo:Set(trailText) end)
+            end
+
+            -- Update live Incubator & Train price summary label
+            local parts = {}
+            for _, s in ipairs(incSigns) do
+                if s.price >= 0 then
+                    local tag = s.locked and "ปลดล็อก" or ("Lv." .. tostring(s.level))
+                    table.insert(parts, string.format("ตู้ %s (%s): %s", tostring(s.slot), tag, fmtCash(s.price)))
+                else
+                    table.insert(parts, string.format("ตู้ %s: MAX", tostring(s.slot)))
+                end
+            end
+            if trainSign and trainSign.price >= 0 then
+                table.insert(parts, "ขอนไม้: " .. fmtCash(trainSign.price))
+            end
+            local incText = #parts > 0 and table.concat(parts, " | ") or "ไม่พบป้ายอัปเกรดในบ้าน"
+            if lblIncInfo and lblIncInfo.Set then
+                pcall(function() lblIncInfo:Set(incText) end)
+            end
+
+            -- Update live Cash-only Mount Shop summary label (hides Robux mounts)
+            local mKeys, nextChange = getCurrentMountShopKeys()
+            local ownedMounts = getOwnedMountsSet()
+            local mParts = {}
+            for _, k in ipairs(mKeys) do
+                local m = MountsMod.byKey and MountsMod.byKey[k]
+                if m and isCashOnlyMount(m) then
+                    local okP, p = pcall(MountsMod.shopPrice, k)
+                    p = (okP and type(p) == "number" and p > 0) and p or m.Price
+                    local statusTag = ownedMounts[k] and "มีแล้ว" or fmtCash(p)
+                    table.insert(mParts, string.format("%s [%s]: %s", tostring(m.DisplayName or m.Key), tostring(m.Tier), statusTag))
+                end
+            end
+            local cdTxt = ""
+            if type(nextChange) == "number" then
+                local remSec = math.max(0, math.ceil(nextChange - Workspace:GetServerTimeNow()))
+                cdTxt = string.format(" (รีเฟรช %d:%02d)", remSec // 60, remSec % 60)
+            end
+            local mountText = (#mParts > 0 and table.concat(mParts, " | ") or "ไม่มีตัวเงินในเกมรอบนี้") .. cdTxt
+            if lblMountShopInfo and lblMountShopInfo.Set then
+                pcall(function() lblMountShopInfo:Set(mountText) end)
+            end
+
+            -- Execute enabled auto-upgrades
+            if State.AutoBuyAxe and (os.clock() - lastAxeTry >= 2.0) then
+                lastAxeTry = os.clock()
+                tryAutoBuyAxe()
+            end
+            if State.AutoBuyTrail then
+                tryAutoBuyTrail()
+            end
+            if State.AutoBuyMount and (os.clock() - lastMountTry >= 2.0) then
+                lastMountTry = os.clock()
+                tryAutoBuyMount()
+            end
+            if State.AutoUpgradeIncubator or State.AutoUnlockIncubator then
+                tryAutoUpgradeIncubators(incSigns)
+            end
+            if State.AutoUpgradeTrain then
+                tryAutoUpgradeTrain(trainSign)
+            end
+        end)
+        task.wait(ok and 1.0 or 1.5)
+    end
+end)
+
+-- แท็บ 4: ไข่และสัตว์เลี้ยง (ตู้ฟักไข่ & คอกสัตว์)
+local EggTab = Window:CreateTab({ Name = "ไข่และสัตว์เลี้ยง", Icon = "egg" })
+local IncBox = EggTab:AddLeftGroupbox({ Name = "ตู้ฟักไข่", Icon = "egg" })
+local SlotBox = EggTab:AddLeftGroupbox({ Name = "ระดับไข่เป้าหมายแต่ละตู้ (1–4)", Icon = "target" })
+local PenBox = EggTab:AddRightGroupbox({ Name = "คอกสัตว์", Icon = "paw-print" })
+
+IncBox:CreateToggle({
+    Name = "ให้อาหารไข่อัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoFeed",
+    Callback = function(v) State.AutoFeed = v end,
+})
+
+IncBox:CreateToggle({
+    Name = "เก็บไข่ออกจากตู้อัตโนมัติ (เมื่อถึงเป้าหมาย)",
+    CurrentValue = false,
+    Flag = "AutoTakeEggs",
+    Callback = function(v) State.AutoTakeEggs = v end,
+})
+
+IncBox:CreateSlider({
+    Name = "ให้อาหารเมื่อมีผลไม้ครบ",
+    Range = { 1, 50 },
+    Increment = 1,
+    Suffix = " ลูก",
+    CurrentValue = 10,
+    Flag = "FeedAt",
+    Callback = function(v) State.FeedAt = v end,
+})
+
+IncBox:CreateDropdown({
+    Name = "เลือกตู้ที่จะป้อน (เลือกหลายตู้ได้)",
+    Options = FeedSlotOptions,
+    CurrentOption = { "ตู้ 1", "ตู้ 2", "ตู้ 3", "ตู้ 4" },
+    MultipleOptions = true,
+    AllowNone = true,
+    Flag = "FeedSlots",
+    Callback = function(opt)
+        local chosen = normalizeMultiSet(opt)
+        local slotSet = {}
+        for label in pairs(chosen) do
+            local num = FeedSlotLabelToNum[label]
+            if num then slotSet[num] = true end
+        end
+        State.FeedSlots = slotSet
+    end,
+})
+
+for slotNum = 1, 4 do
+    SlotBox:CreateDropdown({
+        Name = "เป้าหมาย ตู้ " .. tostring(slotNum),
+        Options = EggNameOptions,
+        CurrentOption = { State.SlotTargetEgg[slotNum] },
+        MultipleOptions = false,
+        AllowNone = false,
+        Flag = "SlotTargetEgg_" .. tostring(slotNum),
+        Callback = function(opt)
+            local val = type(opt) == "table" and opt[1] or opt
+            if type(val) == "string" and val ~= "" then
+                State.SlotTargetEgg[slotNum] = val
+            end
+        end,
+    })
+end
+
+PenBox:CreateToggle({
+    Name = "วางไข่ลงคอกอัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoPlaceEggs",
+    Callback = function(v) State.AutoPlaceEggs = v end,
+})
+
+PenBox:CreateToggle({
+    Name = "ฟักไข่อัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoHatch",
+    Callback = function(v) State.AutoHatch = v end,
+})
+
+PenBox:CreateToggle({
+    Name = "ใส่สัตว์เลี้ยงรายได้ดีสุดอัตโนมัติ",
+    CurrentValue = false,
+    Flag = "AutoEquipBestPets",
+    Callback = function(v)
+        State.AutoEquipBestPets = v
+        if v then
+            task.defer(triggerEquipBestPets)
+        end
+    end,
+})
+
+-- แท็บ 5: ตั้งค่า
+local SettingsTab = Window:CreateTab({ Name = "ตั้งค่า", Icon = "settings" })
+SettingsTab:CreateConfigManager({ Name = "จัดการคอนฟิก", Side = "Left" })
+SettingsTab:CreateThemeManager({ Name = "ธีมสี", Side = "Right" })
+
+local SysBox = SettingsTab:AddRightGroupbox({ Name = "ระบบและภาพลื่น", Icon = "cpu" })
+SysBox:CreateToggle({
+    Name = "กันเตะ AFK 20 นาที",
+    CurrentValue = true,
+    Flag = "AntiAFK",
+    Callback = function(v)
+        State.AntiAFK = v
+        if v then
+            disableOtherIdledConnections()
+            performAntiAfkPulse()
+        end
+    end,
+})
+SysBox:CreateToggle({
+    Name = "ปรับภาพกาก (ลื่นมาก / มือถือ)",
+    CurrentValue = true,
+    Flag = "PotatoGraphics",
+    Callback = function(v)
+        State.BoostFPS = v
+        setBoostFPS(v)
+    end,
+})
+SysBox:CreateButton({
+    Name = "ปิดสคริปต์ Support S",
+    Callback = function()
+        if type(genv._SupportS_ChopTree_Cleanup) == "function" then
+            genv._SupportS_ChopTree_Cleanup()
+        end
+    end,
+})
+
+genv._SupportS_ChopTree_State = State
+
+genv._SupportS_ChopTree_Cleanup = function()
+    if cleanedUp then return end
+    cleanedUp = true
+    State.AutoChop = false
+    State.AutoTrain = false
+    State.AutoTapTrainBoosts = false
+    State.AutoBuyAxe = false
+    State.AutoBuyTrail = false
+    State.AutoBuyMount = false
+    State.AutoUpgradeIncubator = false
+    State.AutoUnlockIncubator = false
+    State.AutoUpgradeTrain = false
+    State.AutoFeed = false
+    State.AutoTakeEggs = false
+    State.AutoPlaceEggs = false
+    State.AutoHatch = false
+    State.AutoEquipBestPets = false
+    State.EspMutated = false
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for _, t in ipairs(threads) do pcall(task.cancel, t) end
+    clearAllEsp()
+    if State.BoostFPS then setBoostFPS(false) end
+    if Library and type(Library.Destroy) == "function" then pcall(function() Library:Destroy() end) end
+    genv._SupportS_ChopTree_Cleanup = nil
+    genv._SupportS_ChopTree_State = nil
+end
+
+task.defer(lockAllGroupboxes)
+task.delay(0.6, lockAllGroupboxes)
+task.delay(0.8, function()
+    if not cleanedUp and State.BoostFPS and not potatoApplied then
+        setBoostFPS(true)
+    end
+end)
+notify("Support S || ตัดต้นไม้และปลูกไข่", "โหลด v3.9 เรียบร้อย! นำ Market Sniper และ Noclip ออก เปลี่ยนเป็นเดินอ้อมสิ่งกีดขวางแล้ว", 3.5)
