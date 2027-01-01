@@ -1,0 +1,961 @@
+--[[ Support S || Saimai Town Edition (v1.3 — Clean)
+     - เมนูหลัก: Info · Bat Crit (ระยะคริหัวสูงสุด 5.0 st + คลิกออกท่าหมุน) · Settings
+     - ซ่อนเมนูตั้งท่าตีไม้พลู (ใช้สัดส่วนที่ตั้งไว้: วิ่งพุ่งไกล 10% · หมุนซ้าย -90° 30% · หมุนขวา +180° 30% · หมุนซ้าย -180° 30%)
+]]
+
+local genv = (getgenv and getgenv()) or _G
+if type(genv._SupportS_Saimai_Cleanup) == "function" then
+    pcall(genv._SupportS_Saimai_Cleanup)
+    task.wait(0.15)
+end
+if type(genv._SupportS_NewCrit_Cleanup) == "function" then
+    pcall(genv._SupportS_NewCrit_Cleanup)
+    task.wait(0.15)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local StatsService = game:GetService("Stats")
+local CoreGui = game:GetService("CoreGui")
+local VirtualUser = game:GetService("VirtualUser")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local CombatRemote = ReplicatedStorage:WaitForChild("CombatRemote")
+
+local function safeRequire(inst)
+    if not inst then return nil end
+    local ok, mod = pcall(require, inst)
+    return ok and type(mod) == "table" and mod or nil
+end
+
+local Shared = ReplicatedStorage:FindFirstChild("Shared")
+local SaimaiMotorPlayer = safeRequire(Shared and Shared:FindFirstChild("SaimaiMotorPlayer"))
+local SaimaiAnimPack = safeRequire(Shared and Shared:FindFirstChild("SaimaiAnimPack"))
+
+---------------------------------------------------------------- ท่าตีไม้พลูทั้ง 11 ท่า
+local BAT_MOVES = {
+    {
+        id = "BatAimStand",
+        label = "ยืนเล็ง",
+        sub = "ท่าตั้งการ์ด · คริ 0% · ยืนนิ่ง",
+        detail = "คริ 0% · ท่ายืนเล็ง · ไม่สปินบูสต์",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = true,
+        moveState = "still",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 0,
+    },
+    {
+        id = "BatCounterL",
+        label = "สวนซ้าย",
+        sub = "สวนกลับซ้าย · คริ 0% · เคาน์เตอร์",
+        detail = "คริ 0% · สวนกลับด้านซ้าย",
+        spinDir = "M90",
+        boostSpin = false,
+        rmbHeld = true,
+        moveState = "strafing",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 14,
+    },
+    {
+        id = "BatCounterR",
+        label = "สวนขวา",
+        sub = "สวนกลับขวา · คริ 0% · เคาน์เตอร์",
+        detail = "คริ 0% · สวนกลับด้านขวา",
+        spinDir = "90",
+        boostSpin = false,
+        rmbHeld = true,
+        moveState = "strafing",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 14,
+    },
+    {
+        id = "BatLow",
+        label = "กวาดล่าง",
+        sub = "ตีต่ำ · คริ 0% · ไม่คริหัว",
+        detail = "คริ 0% · กวาดล่าง · ไม่ติดคริหัว",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = false,
+        moveState = "still",
+        shiftHeld = false,
+        stealth = true,
+        spinRange = 0,
+    },
+    {
+        id = "BatGroundSpot",
+        label = "ซ้ำคนล้ม",
+        sub = "ตีคนล้ม · คริ 0.98 · ซ้ำพื้น",
+        detail = "คริ 0.98 · ท่าซ้ำเป้าหมายที่ล้ม",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = true,
+        moveState = "still",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 0,
+    },
+    {
+        id = "BatWalkAttack",
+        label = "เดินตี",
+        sub = "ตีปกติ · คริ 0.98 · มาตรฐาน",
+        detail = "คริ 0.98 · ท่าเดินตีมาตรฐาน",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = false,
+        moveState = "walking",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 0,
+    },
+    {
+        id = "BatRunAttack",
+        label = "วิ่งตี",
+        sub = "พุ่งตีเร็ว · คริ 0.98 · มาตรฐาน",
+        detail = "คริ 0.98 · วิ่งพุ่งตีเร็ว",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = false,
+        moveState = "running",
+        shiftHeld = true,
+        stealth = false,
+        spinRange = 14,
+    },
+    {
+        id = "BatRunAttackLong",
+        label = "วิ่งพุ่งไกล",
+        sub = "พุ่งระยะไกล · คริ 0.98 · พุ่งตี",
+        detail = "คริ 0.98 · วิ่งพุ่งตีระยะไกล",
+        spinDir = "",
+        boostSpin = false,
+        rmbHeld = false,
+        moveState = "running",
+        shiftHeld = true,
+        stealth = false,
+        spinRange = 18,
+    },
+    {
+        id = "BatShortM90",
+        label = "หมุนซ้าย -90°",
+        sub = "กันฮีล · คริ 0.98 · สปินบูสต์",
+        detail = "คริ 0.98 · กันฮีล · เปิดสปินบูสต์",
+        spinDir = "M90",
+        boostSpin = true,
+        rmbHeld = true,
+        moveState = "strafing",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 19.5,
+    },
+    {
+        id = "BatShort180",
+        label = "หมุนขวา +180°",
+        sub = "พุ่งไกล +180° · คริ 1.02 · สปินบูสต์",
+        detail = "คริ 1.02 · พุ่งไกล · เปิดสปินบูสต์",
+        spinDir = "180",
+        boostSpin = true,
+        rmbHeld = true,
+        moveState = "strafing",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 23.0,
+    },
+    {
+        id = "BatShortM180",
+        label = "หมุนซ้าย -180°",
+        sub = "คริแรงสุด · คริ 1.08 · สปินบูสต์",
+        detail = "คริ 1.08 · แรงสุด · เปิดสปินบูสต์",
+        spinDir = "M180",
+        boostSpin = true,
+        rmbHeld = true,
+        moveState = "strafing",
+        shiftHeld = false,
+        stealth = false,
+        spinRange = 16.5,
+    },
+}
+
+local MOVE_BY_ID = {}
+for _, m in ipairs(BAT_MOVES) do
+    MOVE_BY_ID[m.id] = m
+end
+
+local CONFIG_FILE = "SupportS_SaimaiExtras.json"
+local connections, threads = {}, {}
+local cleanedUp = false
+local oldNamecall = nil
+local Library
+
+local function trackConn(conn) if conn then table.insert(connections, conn) end return conn end
+local function trackThread(fn) local t = task.spawn(fn) table.insert(threads, t) return t end
+local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
+
+local State = {
+    -- เดิม v1.1 + อัปเกรด v1.3
+    BatCritEnabled = false,
+    BatCritChance = 100,
+    SwingCritAssist = true,
+    CritRange = 5.0,
+    TargetFilter = "All (Players + Bots + Dummies)",
+    AutoHeal = false, HealThreshold = 55,
+    AutoArmor = false, ArmorThreshold = 40,
+    AntiAFK = true, BoostFPS = false,
+    SessionHits = 0, SessionCrits = 0,
+    LastSwingCritTime = 0, LastHookedSwingTime = 0,
+    LastHealTime = 0, LastArmorTime = 0,
+
+    -- ท่าตีไม้พลู (Spin-Boost · ซ่อนเมนู · สัดส่วนที่ตั้งไว้ครบ 100%)
+    SpinBoostEnabled = false,
+    AntiHealM90 = false,
+    PercentWeights = {
+        BatRunAttackLong = 10,
+        BatShortM90 = 30,
+        BatShort180 = 30,
+        BatShortM180 = 30,
+    },
+    PreviewMove = "BatShortM180",
+    LastSpinMove = "BatShortM180",
+}
+
+-- โหลดค่าที่บันทึกไว้สำหรับ ท่าตีไม้พลู
+do
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local okExists, exists = pcall(isfile, CONFIG_FILE)
+        if okExists and exists then
+            local okRead, raw = pcall(readfile, CONFIG_FILE)
+            if okRead and type(raw) == "string" and raw ~= "" then
+                local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
+                if okDec and type(data) == "table" then
+                    if type(data.SpinBoostEnabled) == "boolean" then State.SpinBoostEnabled = data.SpinBoostEnabled end
+                    if type(data.AntiHealM90) == "boolean" then State.AntiHealM90 = data.AntiHealM90 end
+                    if type(data.PercentWeights) == "table" then
+                        local pw, sum = {}, 0
+                        for id, w in pairs(data.PercentWeights) do
+                            local num = tonumber(w)
+                            if MOVE_BY_ID[id] and num and num > 0 and sum < 100 then
+                                local v = clamp(math.floor(num + 0.5), 0, 100 - sum)
+                                if v > 0 then
+                                    pw[id] = v
+                                    sum += v
+                                end
+                            end
+                        end
+                        if next(pw) ~= nil then State.PercentWeights = pw end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local saveToken = 0
+local function saveExtrasConfig()
+    if type(writefile) ~= "function" then return end
+    saveToken += 1
+    local myToken = saveToken
+    task.delay(0.4, function()
+        if myToken ~= saveToken then return end
+        pcall(function()
+            writefile(CONFIG_FILE, HttpService:JSONEncode({
+                SpinBoostEnabled = State.SpinBoostEnabled,
+                AntiHealM90 = State.AntiHealM90,
+                PercentWeights = State.PercentWeights,
+            }))
+        end)
+    end)
+end
+
+local function notify(title, content, duration)
+    if Library and type(Library.Notify) == "function" then
+        pcall(function() Library:Notify({ Title = tostring(title), Content = tostring(content), Duration = duration or 3 }) end)
+    end
+end
+
+local function rollPercent(pct)
+    if pct >= 100 then return true end
+    if pct <= 0 then return false end
+    return math.random(1, 100) <= pct
+end
+
+local function getCharacter()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil, nil end
+    return char, char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+local function isBatEquipped()
+    return LocalPlayer:GetAttribute("SaimaiWeapon") == "bat"
+end
+
+local function isValidTargetModel(model)
+    if not (model and model:IsA("Model") and model ~= LocalPlayer.Character) then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    local head = model:FindFirstChild("Head")
+    if not (hum and hum.Health > 0 and hrp and head) then return false end
+    if model:GetAttribute("SaimaiDead") == true then return false end
+    local isPlayer = Players:GetPlayerFromCharacter(model) ~= nil
+    if State.TargetFilter == "Players Only" and not isPlayer then return false
+    elseif State.TargetFilter == "Bots & Dummies Only" and isPlayer then return false end
+    return true
+end
+
+local function isTargetHealing(model)
+    if not model then return false end
+    return (model:GetAttribute("SaimaiHealing") == true and model:GetAttribute("SaimaiHealFreeMove") ~= true)
+        or model:GetAttribute("SaimaiReviving") == true
+end
+
+local function collectAllTargets()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character and isValidTargetModel(plr.Character) then
+            table.insert(list, plr.Character)
+        end
+    end
+    for _, folderName in ipairs({ "SaimaiBots", "SaimaiDummies" }) do
+        local folder = Workspace:FindFirstChild(folderName)
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if isValidTargetModel(child) then table.insert(list, child) end
+            end
+        end
+    end
+    return list
+end
+
+local function findClosestTargetInRange(maxRange, maxVert)
+    local _, myRoot = getCharacter()
+    if not myRoot then return nil end
+    local vertCap = maxVert or 4.2
+    local bestModel, bestDist = nil, maxRange
+    for _, model in ipairs(collectAllTargets()) do
+        local root = model:FindFirstChild("HumanoidRootPart")
+        if root then
+            local horizDist = ((root.Position - myRoot.Position) * Vector3.new(1, 0, 1)).Magnitude
+            local vertDist = math.abs(root.Position.Y - myRoot.Position.Y)
+            if horizDist <= bestDist and vertDist <= vertCap then
+                bestDist = horizDist
+                bestModel = model
+            end
+        end
+    end
+    return bestModel
+end
+
+local function teleportToPos(pos)
+    local char, hrp = getCharacter()
+    if not (char and hrp) then return false end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    char:PivotTo(CFrame.new(pos))
+    return true
+end
+
+local function selectNextMoveId(target)
+    if State.AntiHealM90 and target and isTargetHealing(target) then
+        return "BatShortM90"
+    end
+    local total = 0
+    for _, m in ipairs(BAT_MOVES) do
+        total += math.max(0, tonumber(State.PercentWeights[m.id]) or 0)
+    end
+    if total > 0 then
+        local roll = math.random() * total
+        local acc = 0
+        for _, m in ipairs(BAT_MOVES) do
+            acc += math.max(0, tonumber(State.PercentWeights[m.id]) or 0)
+            if roll <= acc then
+                return m.id
+            end
+        end
+    end
+    return "BatShortM180"
+end
+
+-- Event-Driven Swing & Head-Crit Engine (ดึง swingNonce ตรงจาก CombatRemote.OnClientEvent "actionLock" — ไม่มี getgc/filtergc ไม่แลค)
+local activeSwing = nil
+local lastAttackTarget = nil
+local lastAttackTargetAt = 0
+local lastCritNonceSent = nil
+
+local NON_CRIT_BAT_CLIPS = {
+    BatIdle = true, BatWalk = true, BatRun = true,
+    BatAimIdle = true, BatAimStand = true,
+    BatLow = true, BatCounterL = true, BatCounterR = true,
+    BatAntiAs = true, BatCounterHitL = true, BatCounterHitR = true,
+}
+
+local function isBatCritClip(clip)
+    return type(clip) == "string"
+        and string.sub(clip, 1, 3) == "Bat"
+        and not NON_CRIT_BAT_CLIPS[clip]
+        and not string.find(clip, "Hit", 1, true)
+        and string.sub(clip, -1) ~= "V"
+end
+
+local function headPoint(model)
+    local head = model and model:FindFirstChild("Head")
+    return head and (head.Position + Vector3.new(0, 0.02, 0)) or nil
+end
+
+local function targetOffsets(model)
+    local _, myRoot = getCharacter()
+    local tRoot = model and model:FindFirstChild("HumanoidRootPart")
+    if not (myRoot and tRoot) then return math.huge, math.huge, -1 end
+    local delta = tRoot.Position - myRoot.Position
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    local horiz = flat.Magnitude
+    local vert = delta.Y
+    local look = Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z)
+    local dot = (horiz > 0.05 and look.Magnitude > 0.01) and look.Unit:Dot(flat.Unit) or 1
+    return horiz, vert, dot
+end
+
+local function canCritTarget(model, maxRange, clip)
+    if not isValidTargetModel(model) then return false, math.huge, -1 end
+    if isTargetHealing(model) then return false, math.huge, -1 end
+    local horiz, vert, dot = targetOffsets(model)
+    local isSpin180 = (clip == "BatShortM180" or clip == "BatShort180")
+    local maxUp = isSpin180 and 4.0 or 2.8
+    if horiz > maxRange or vert > maxUp or vert < -2.6 then
+        return false, horiz, dot
+    end
+    return true, horiz, dot
+end
+
+local function findBestCritTarget(sw, maxRange)
+    local clip = sw and sw.clip or ""
+    -- 1) เช็ก homingTarget (เป้าที่พุ่งดูดใส่) ก่อนเป็นอันดับแรก
+    if sw and sw.homingTarget then
+        local okH = canCritTarget(sw.homingTarget, maxRange, clip)
+        if okH then return sw.homingTarget end
+    end
+    -- 2) หาเป้าที่ใกล้ที่สุดในระยะคริหัว (ให้คะแนนพิเศษเป้าด้านหน้าตัวละคร)
+    local bestModel, bestScore = nil, math.huge
+    for _, model in ipairs(collectAllTargets()) do
+        local okC, horiz, dot = canCritTarget(model, maxRange, clip)
+        if okC then
+            local score = horiz - (dot > 0 and dot * 0.6 or 0)
+            if score < bestScore then
+                bestScore = score
+                bestModel = model
+            end
+        end
+    end
+    return bestModel
+end
+
+-- Hook: คลิกออกท่าหมุน (attack) + เพิ่มอัตราการคริ (meleeContact -> batHeadCrit) + กันส่งซ้ำ (lastCritNonceSent)
+local RemoteFireServer = CombatRemote.FireServer
+
+if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" and type(newcclosure) == "function" and type(checkcaller) == "function" then
+    local okHook, prev = pcall(function()
+        return hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if self ~= CombatRemote or cleanedUp or checkcaller() then
+                return oldNamecall(self, ...)
+            end
+            local method = getnamecallmethod()
+            if method ~= "FireServer" then
+                return oldNamecall(self, ...)
+            end
+
+            local cmd, payload = ...
+
+            -- 1) คลิกออกท่าหมุน (Spin-Boost + พุ่งดูด)
+            if cmd == "attack" and type(payload) == "table" and State.SpinBoostEnabled and isBatEquipped() then
+                local okSpin, newPayload = pcall(function()
+                    local tgt = (payload.target and isValidTargetModel(payload.target)) and payload.target or nil
+                    if not tgt then
+                        tgt = findClosestTargetInRange(23.0, 6.5)
+                    end
+
+                    local moveId = selectNextMoveId(tgt)
+                    local move = MOVE_BY_ID[moveId] or MOVE_BY_ID.BatShortM180
+                    State.LastSpinMove = move.id
+
+                    local cloned = {}
+                    for k, v in pairs(payload) do cloned[k] = v end
+
+                    cloned.moveState = move.moveState
+                    cloned.shiftHeld = move.shiftHeld
+                    cloned.rmbHeld = move.rmbHeld
+                    cloned.stealth = move.stealth
+                    cloned.spinDir = move.spinDir
+
+                    local maxRange = move.spinRange > 0 and move.spinRange or 19.5
+                    local inRangeTarget = nil
+                    if tgt then
+                        local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        local tRoot = tgt:FindFirstChild("HumanoidRootPart")
+                        if myRoot and tRoot then
+                            local horiz = ((tRoot.Position - myRoot.Position) * Vector3.new(1, 0, 1)).Magnitude
+                            if horiz <= maxRange then
+                                inRangeTarget = tgt
+                                local flat = (tRoot.Position - myRoot.Position) * Vector3.new(1, 0, 1)
+                                if flat.Magnitude > 0.1 then
+                                    cloned.camLook = flat.Unit
+                                end
+                            end
+                        end
+                    end
+
+                    cloned.target = inRangeTarget or tgt
+                    cloned.boostSpin = move.boostSpin and (inRangeTarget ~= nil)
+                    if inRangeTarget then
+                        lastAttackTarget = inRangeTarget
+                        lastAttackTargetAt = os.clock()
+                    end
+
+                    return cloned
+                end)
+                if okSpin and type(newPayload) == "table" then
+                    return RemoteFireServer(self, "attack", newPayload)
+                end
+                return RemoteFireServer(self, ...)
+            end
+
+            -- 2) meleeContact: กันชนกับ batHeadCrit ในรอบเดียวกัน + อัปเกรดเป็น batHeadCrit ถ้ายังไม่ได้ส่ง
+            if cmd == "meleeContact" and type(payload) == "table" and payload.target then
+                local nonce = tonumber(payload.swingNonce) or (activeSwing and activeSwing.swingNonce)
+                -- ถ้ารอบหวดนี้ส่ง batHeadCrit ไปแล้ว ไม่ต้องส่ง meleeContact ซ้ำ
+                if nonce ~= nil and lastCritNonceSent == nonce then
+                    return nil
+                end
+
+                State.SessionHits += 1
+                local sw = (activeSwing and activeSwing.swingNonce == nonce) and activeSwing or nil
+                local clipOk = (not sw) or isBatCritClip(sw.clip)
+                local rollOk = sw and sw.critRolled
+                if rollOk == nil then rollOk = rollPercent(State.BatCritChance) end
+
+                if State.BatCritEnabled
+                    and isBatEquipped()
+                    and clipOk
+                    and rollOk
+                    and canCritTarget(payload.target, State.CritRange, sw and sw.clip or "") then
+                    local hp = headPoint(payload.target)
+                    if hp then
+                        State.LastHookedSwingTime = os.clock()
+                        State.SessionCrits += 1
+                        if nonce ~= nil then lastCritNonceSent = nonce end
+                        if sw then sw.headCritSent = true end
+                        return RemoteFireServer(self, "batHeadCrit", {
+                            target = payload.target,
+                            swingNonce = nonce,
+                            hitPt = hp,
+                        })
+                    end
+                end
+                return RemoteFireServer(self, ...)
+
+            -- 3) batHeadCrit จากตัวเกมเอง: กันส่งซ้ำในรอบ swingNonce เดียวกัน
+            elseif cmd == "batHeadCrit" then
+                local nonce = type(payload) == "table" and tonumber(payload.swingNonce) or nil
+                if nonce ~= nil and lastCritNonceSent == nonce then
+                    return nil
+                end
+                if nonce ~= nil then lastCritNonceSent = nonce end
+                if activeSwing and activeSwing.swingNonce == nonce then
+                    activeSwing.headCritSent = true
+                end
+                State.LastHookedSwingTime = os.clock()
+                State.SessionHits += 1
+                State.SessionCrits += 1
+                return RemoteFireServer(self, ...)
+            end
+
+            return RemoteFireServer(self, ...)
+        end))
+    end)
+    if okHook and type(prev) == "function" then oldNamecall = prev end
+end
+
+-- Event-Driven Head-Crit + Spin-Boost Engage ตรงจาก CombatRemote.OnClientEvent ("actionLock")
+trackConn(CombatRemote.OnClientEvent:Connect(function(cmd, payload)
+    if cleanedUp or cmd ~= "actionLock" or type(payload) ~= "table" then return end
+    local clip = type(payload.rmClip) == "string" and payload.rmClip or ""
+    if clip == "" then return end
+
+    local dur = math.max(0.05, tonumber(payload.duration) or 0.6)
+    local homingDur = tonumber(payload.homingDur) or (dur * 0.45)
+    local origHitT = tonumber(payload.origHitT)
+    local minHitT = math.min(origHitT or homingDur, homingDur)
+    local winStart
+    if clip == "BatShortM180" then
+        winStart = math.max(0.06, minHitT - 0.14)
+    elseif clip == "BatShort180" then
+        winStart = math.max(0.05, minHitT - 0.20)
+    else
+        winStart = math.max(0.06, minHitT - 0.18)
+    end
+
+    local sw = {
+        swingNonce = tonumber(payload.swingNonce),
+        clip = clip,
+        startT = os.clock(),
+        dur = dur,
+        homingDur = homingDur,
+        origHitT = origHitT,
+        winStart = winStart,
+        winEnd = dur * 0.94,
+        homingTarget = (typeof(payload.homingTarget) == "Instance" and payload.homingTarget:IsA("Model")) and payload.homingTarget or nil,
+        isNoHomingSpin = payload.isNoHomingSpin == true,
+        headCritSent = false,
+        critRolled = isBatCritClip(clip) and rollPercent(State.BatCritChance) or false,
+    }
+    activeSwing = sw
+
+    if not isBatEquipped() then return end
+
+    -- พุ่งดูดเสริมอัตโนมัติ (spinBoostEngage) ถ้าคลิกออกท่าหมุนแล้วยังไม่ได้ล็อกเป้าพุ่ง
+    if State.SpinBoostEnabled and string.sub(clip, 1, 3) == "Bat" and sw.isNoHomingSpin and sw.homingTarget == nil then
+        local engageTgt = nil
+        if lastAttackTarget and (os.clock() - lastAttackTargetAt < 0.6) and isValidTargetModel(lastAttackTarget) then
+            engageTgt = lastAttackTarget
+        else
+            engageTgt = findClosestTargetInRange(23.0, 6.5)
+        end
+        if engageTgt then
+            pcall(RemoteFireServer, CombatRemote, "spinBoostEngage", { target = engageTgt })
+        end
+    end
+end))
+
+-- Heartbeat Loop (~60Hz, ไม่สร้าง thread ซ้อน และไม่สแกน getgc) สำหรับส่ง batHeadCrit ในช่วงเวลาหวดไม้จริง
+trackConn(RunService.Heartbeat:Connect(function()
+    if cleanedUp or not State.BatCritEnabled or not isBatEquipped() then return end
+    local sw = activeSwing
+    if not sw or sw.headCritSent or not sw.critRolled or not sw.swingNonce then return end
+    if lastCritNonceSent == sw.swingNonce then
+        sw.headCritSent = true
+        return
+    end
+    if not isBatCritClip(sw.clip) then return end
+
+    local elapsed = os.clock() - sw.startT
+    if elapsed < sw.winStart then return end
+    if elapsed > sw.winEnd then
+        activeSwing = nil
+        return
+    end
+
+    local target = findBestCritTarget(sw, State.CritRange)
+    if not target then return end
+
+    local hp = headPoint(target)
+    if not hp then return end
+
+    sw.headCritSent = true
+    lastCritNonceSent = sw.swingNonce
+    State.LastSwingCritTime = os.clock()
+    State.SessionHits += 1
+    State.SessionCrits += 1
+    pcall(RemoteFireServer, CombatRemote, "batHeadCrit", {
+        target = target,
+        swingNonce = sw.swingNonce,
+        hitPt = hp,
+    })
+end))
+
+-- Auto Heal / Auto Armor
+trackThread(function()
+    while not cleanedUp do
+        local char, _, hum = getCharacter()
+        local now = os.clock()
+        if char and hum and hum.Health > 0 and LocalPlayer:GetAttribute("SaimaiDead") ~= true then
+            if State.AutoHeal and (hum.Health / math.max(1, hum.MaxHealth)) * 100 <= State.HealThreshold then
+                if char:GetAttribute("SaimaiHealing") ~= true and now - State.LastHealTime >= 4.2 then
+                    State.LastHealTime = now
+                    pcall(function() CombatRemote:FireServer("heal", {}) end)
+                end
+            end
+            if State.AutoArmor then
+                local armor = tonumber(LocalPlayer:GetAttribute("Armor")) or tonumber(char:GetAttribute("SaimaiArmor")) or 0
+                if armor <= State.ArmorThreshold and char:GetAttribute("SaimaiArmoring") ~= true and now - State.LastArmorTime >= 3.2 then
+                    State.LastArmorTime = now
+                    pcall(function() CombatRemote:FireServer("useArmor", {}) end)
+                end
+            end
+        end
+        task.wait(0.25)
+    end
+end)
+
+local huiRoot = (type(gethui) == "function" and pcall(gethui) and gethui()) or CoreGui
+
+trackConn(LocalPlayer.Idled:Connect(function()
+    if cleanedUp or not State.AntiAFK then return end
+    pcall(function() VirtualUser:CaptureController() VirtualUser:ClickButton2(Vector2.new()) end)
+end))
+
+local origShadows = Lighting.GlobalShadows
+local function setBoostFPS(enabled)
+    if enabled then
+        Lighting.GlobalShadows = false
+        for _, v in ipairs(Lighting:GetDescendants()) do
+            if v:IsA("PostEffect") or v:IsA("Atmosphere") then v.Enabled = false end
+        end
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    else
+        Lighting.GlobalShadows = origShadows
+    end
+end
+
+---------------------------------------------------------------- Support S Window (v1.3)
+Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/shoppp-eng/keyT/refs/heads/main/raw"))()
+Library:SetDefaultTheme("Nebula")
+
+local Window = Library:CreateWindow({
+    Name = "Support S",
+    Icon = "rbxassetid://100350749665453",
+    LoadingTitle = "Support S",
+    LoadingSubtitle = "Saimai Town v1.1+",
+    ToggleUIKeybind = "RightControl",
+    ConfigurationSaving = { Enabled = true, FolderName = "Support S", FileName = "SaimaiTownConfig" },
+    ToggleButton = { Platform = "Mobile" },
+    Home = {
+        Title = "Support S  ||  Saimai Town",
+        Tier = "Saimai Edition",
+        Discord = "https://discord.gg/Hhq5BVkSQ",
+        Website = "https://discord.gg/Hhq5BVkSQ",
+        Features = false,
+        Stats = { "Players", "Session", "FPS", "Ping" },
+    },
+})
+
+local function lockGuiTree(root)
+    if not root then return end
+    for _, desc in ipairs(root:GetDescendants()) do
+        if desc:IsA("GuiObject") then pcall(function() desc.AutoLocalize = false end) end
+        if desc:IsA("GuiButton") and (desc.Name == "Popout" or desc.Name == "Collapse" or desc.Name == "Chevron") then
+            pcall(function() desc.Visible = false end)
+        end
+    end
+end
+
+local function lockAllGroupboxes()
+    local roots = { CoreGui, PlayerGui }
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then table.insert(roots, 1, hui) end
+    end
+    for _, parent in ipairs(roots) do
+        for _, gui in ipairs(parent:GetChildren()) do
+            if gui:IsA("ScreenGui") and (string.find(gui.Name, "Support", 1, true) or string.find(gui.Name, "Nebula", 1, true) or string.find(gui.Name, "Rayfield", 1, true)) then
+                pcall(function() gui.AutoLocalize = false end)
+                lockGuiTree(gui)
+            end
+        end
+    end
+    if Library and type(Library.HideExtras) == "function" then pcall(function() Library:HideExtras() end) end
+end
+
+local SupportSGui = nil
+do
+    for _, r in ipairs({ huiRoot, CoreGui, PlayerGui }) do
+        local g = r and r:FindFirstChild("Support S")
+        if g and g:IsA("ScreenGui") then
+            SupportSGui = g
+            break
+        end
+    end
+end
+
+local COLORS = {
+    bg = Color3.fromRGB(14, 12, 28),
+    header = Color3.fromRGB(18, 15, 35),
+    card = Color3.fromRGB(23, 19, 43),
+    cardSelected = Color3.fromRGB(39, 32, 68),
+    stage = Color3.fromRGB(11, 9, 23),
+    rule = Color3.fromRGB(35, 29, 62),
+    stroke = Color3.fromRGB(52, 43, 92),
+    accent = Color3.fromRGB(168, 118, 255),
+    accentEnd = Color3.fromRGB(118, 72, 238),
+    accentDark = Color3.fromRGB(112, 76, 192),
+    accentDeep = Color3.fromRGB(45, 31, 82),
+    valueBox = Color3.fromRGB(31, 26, 58),
+    btn = Color3.fromRGB(35, 29, 62),
+    text = Color3.fromRGB(244, 242, 255),
+    sub = Color3.fromRGB(152, 144, 186),
+    knob = Color3.fromRGB(255, 255, 255),
+}
+
+local function uiNew(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do inst[k] = v end
+    inst.Parent = parent
+    return inst
+end
+local function uiCorner(parent, r) return uiNew("UICorner", { CornerRadius = UDim.new(0, r) }, parent) end
+local function uiStroke(parent, color, thickness)
+    return uiNew("UIStroke", { Color = color, Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, parent)
+end
+local PREVIEW_STEP = 1 / 30
+
+---------------------------------------------------------------- Tab 1: Info (v1.1)
+local InfoTab = Window:CreateTab({ Name = "Info", Icon = "rbxassetid://10723415903" })
+local InfoLeft = InfoTab:AddLeftGroupbox({ Name = "Player Info", Icon = "rbxassetid://10747373176" })
+local InfoRight = InfoTab:AddRightGroupbox({ Name = "Combat Stats", Icon = "rbxassetid://10723375250" })
+
+InfoLeft:CreateLabel("Player: " .. LocalPlayer.DisplayName .. " (@" .. LocalPlayer.Name .. ")")
+local lblWeapon = InfoLeft:CreateLabel("Weapon: ...")
+local lblHealth = InfoLeft:CreateLabel("HP / Armor: ...")
+local lblStamina = InfoLeft:CreateLabel("Stamina: ...")
+
+local lblCritCfg = InfoRight:CreateLabel("Bat Crit Boost: OFF (100%)")
+local lblSessionStats = InfoRight:CreateLabel("Session Hits: 0  |  Crits: 0")
+local lblPerf = InfoRight:CreateLabel("FPS / Ping: ...")
+InfoRight:CreateButton({
+    Name = "Copy Discord Invite",
+    Callback = function()
+        if type(setclipboard) == "function" then
+            setclipboard("https://discord.gg/Hhq5BVkSQ")
+            notify("Discord", "Copied invite link.", 2)
+        end
+    end,
+})
+
+trackThread(function()
+    local frames, lastT = 0, os.clock()
+    local c = trackConn(RunService.RenderStepped:Connect(function() frames += 1 end))
+    while not cleanedUp do
+        local now = os.clock()
+        local fps = math.floor(frames / math.max(0.1, now - lastT))
+        frames = 0
+        lastT = now
+        local ping = 0
+        pcall(function() ping = math.floor(StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()) end)
+        local char, _, hum = getCharacter()
+        local wep = tostring(LocalPlayer:GetAttribute("SaimaiWeapon") or "fist")
+        local hp = hum and math.floor(hum.Health) or 0
+        local maxHp = hum and math.floor(hum.MaxHealth) or 100
+        local armor = tonumber(LocalPlayer:GetAttribute("Armor")) or (char and tonumber(char:GetAttribute("SaimaiArmor"))) or 0
+        local stam = tonumber(LocalPlayer:GetAttribute("Stamina")) or 0
+        pcall(function()
+            if lblWeapon.Set then
+                lblWeapon:Set("Weapon: " .. wep)
+                lblHealth:Set(string.format("HP: %d/%d  |  Armor: %d", hp, maxHp, math.floor(armor)))
+                lblStamina:Set("Stamina: " .. tostring(math.floor(stam)))
+                lblCritCfg:Set(string.format("Bat Crit Boost: %s (%d%%)", State.BatCritEnabled and "ON" or "OFF", State.BatCritChance))
+                lblSessionStats:Set(string.format("Session Hits: %d  |  Crits: %d", State.SessionHits, State.SessionCrits))
+                lblPerf:Set(string.format("FPS: %d  |  Ping: %dms", fps, ping))
+            end
+        end)
+        task.wait(0.8)
+    end
+    if c then c:Disconnect() end
+end)
+
+---------------------------------------------------------------- Tab 2: Bat Crit (v1.3 — ระยะคริหัวสูงสุด 5.0 st + คลิกออกท่าหมุน)
+local CombatTab = Window:CreateTab({ Name = "Bat Crit", Icon = "rbxassetid://10709769841" })
+local CritBox = CombatTab:AddLeftGroupbox({ Name = "ไม้พลู (คริหัว & ท่าหมุน)", Icon = "rbxassetid://10709769841" })
+local SurvivalBox = CombatTab:AddRightGroupbox({ Name = "Weapon & Survival", Icon = "rbxassetid://10734950309" })
+
+CritBox:CreateToggle({
+    Name = "เพิ่มอัตราการคริ (เพิ่มอัตราการคริเมื่อใช้ไม้)",
+    CurrentValue = false,
+    Flag = "BatCritEnabled",
+    Callback = function(v)
+        State.BatCritEnabled = v
+    end,
+})
+CritBox:CreateSlider({
+    Name = "ระยะคริหัว",
+    Range = { 3.5, 5.0 },
+    Increment = 0.1,
+    Suffix = " st",
+    CurrentValue = 5.0,
+    Flag = "CritRangeMax5",
+    Callback = function(v)
+        State.CritRange = clamp(v, 3.5, 5.0)
+    end,
+})
+CritBox:CreateSlider({
+    Name = "โอกาสติดคริ (%)",
+    Range = { 0, 100 },
+    Increment = 5,
+    Suffix = " %",
+    CurrentValue = 100,
+    Flag = "BatCritChance",
+    Callback = function(v)
+        State.BatCritChance = v
+    end,
+})
+CritBox:CreateToggle({
+    Name = "คลิกออกท่าหมุน (ออกท่าที่ตั้งไว้พร้อมพุ่งดูด)",
+    CurrentValue = State.SpinBoostEnabled,
+    Flag = "SpinBoostClick",
+    Callback = function(v)
+        State.SpinBoostEnabled = v
+        saveExtrasConfig()
+    end,
+})
+CritBox:CreateDropdown({
+    Name = "Target Filter",
+    Options = { "All (Players + Bots + Dummies)", "Players Only", "Bots & Dummies Only" },
+    CurrentOption = { "All (Players + Bots + Dummies)" },
+    MultipleOptions = false,
+    AllowNone = false,
+    Flag = "TargetFilter",
+    Callback = function(opt) State.TargetFilter = type(opt) == "table" and opt[1] or opt end,
+})
+
+SurvivalBox:CreateButton({ Name = "ถือไม้พลู (Equip Bat)", Callback = function() pcall(function() CombatRemote:FireServer("equipWeapon", "bat") end) notify("Weapon", "Equipped ไม้พลู (Bat)", 2) end })
+SurvivalBox:CreateButton({ Name = "ถือปากฉลาม (Equip Knife)", Callback = function() pcall(function() CombatRemote:FireServer("equipWeapon", "knife") end) notify("Weapon", "Equipped ปากฉลาม (Knife)", 2) end })
+SurvivalBox:CreateButton({ Name = "เก็บอาวุธ (Fist)", Callback = function() pcall(function() CombatRemote:FireServer("equipWeapon", "fist") end) end })
+SurvivalBox:CreateToggle({ Name = "Auto ปั้มยา (Heal)", CurrentValue = false, Flag = "AutoHeal", Callback = function(v) State.AutoHeal = v end })
+SurvivalBox:CreateSlider({ Name = "ปั้มยาเมื่อ HP ต่ำกว่า", Range = { 10, 95 }, Increment = 5, Suffix = "%", CurrentValue = 55, Flag = "HealThreshold", Callback = function(v) State.HealThreshold = v end })
+SurvivalBox:CreateToggle({ Name = "Auto ใส่เกราะ (Armor)", CurrentValue = false, Flag = "AutoArmor", Callback = function(v) State.AutoArmor = v end })
+SurvivalBox:CreateSlider({ Name = "ใส่เกราะเมื่อ Armor ต่ำกว่า", Range = { 0, 95 }, Increment = 5, Suffix = "", CurrentValue = 40, Flag = "ArmorThreshold", Callback = function(v) State.ArmorThreshold = v end })
+
+---------------------------------------------------------------- Tab 6: Settings (v1.1)
+local SettingsTab = Window:CreateTab({ Name = "Settings", Icon = "rbxassetid://10734950309" })
+SettingsTab:CreateConfigManager({ Name = "Configs", Side = "Left" })
+SettingsTab:CreateThemeManager({ Name = "Themes", Side = "Right" })
+
+local SysBox = SettingsTab:AddRightGroupbox({ Name = "System", Icon = "rbxassetid://10734923549" })
+SysBox:CreateToggle({ Name = "Anti-AFK", CurrentValue = true, Flag = "AntiAFK", Callback = function(v) State.AntiAFK = v end })
+SysBox:CreateToggle({ Name = "Boost FPS", CurrentValue = false, Flag = "BoostFPS", Callback = function(v) State.BoostFPS = v setBoostFPS(v) end })
+SysBox:CreateButton({
+    Name = "Unload Support S",
+    Callback = function() if type(genv._SupportS_Saimai_Cleanup) == "function" then genv._SupportS_Saimai_Cleanup() end end,
+})
+
+---------------------------------------------------------------- Cleanup
+genv._SupportS_Saimai_Cleanup = function()
+    if cleanedUp then return end
+    cleanedUp = true
+    State.BatCritEnabled = false
+    State.SwingCritAssist = false
+    State.SpinBoostEnabled = false
+    State.AutoHeal = false
+    State.AutoArmor = false
+    if type(oldNamecall) == "function" and type(hookmetamethod) == "function" then
+        pcall(hookmetamethod, game, "__namecall", oldNamecall)
+        oldNamecall = nil
+    end
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    table.clear(connections)
+    for _, t in ipairs(threads) do pcall(task.cancel, t) end
+    table.clear(threads)
+    if State.BoostFPS then setBoostFPS(false) end
+    if Library and type(Library.Destroy) == "function" then pcall(function() Library:Destroy() end) end
+    genv._SupportS_Saimai_Cleanup = nil
+end
+
+genv._SupportS_Saimai_State = State
+
+task.defer(lockAllGroupboxes)
+task.delay(0.6, lockAllGroupboxes)
+notify("Support S || Saimai Town", "v1.3 loaded (Info + Bat Crit + Settings)!", 3.5)
