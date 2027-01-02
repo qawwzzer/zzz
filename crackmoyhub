@@ -1,0 +1,134 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local FAKE_KEY = "OYB-1234-5678-9ABC"
+getgenv().SCRIPT_KEY = FAKE_KEY
+getgenv().Key = FAKE_KEY
+getgenv().OYB_KEY = FAKE_KEY
+
+local function log(...)
+    local t = {}
+    for i = 1, select("#", ...) do t[#t + 1] = tostring(select(i, ...)) end
+    print("[OYB]", table.concat(t, " "))
+end
+
+local function isOYB(url)
+    if type(url) ~= "string" then return false end
+    return string.find(string.lower(url), "oybofficial.com", 1, true) ~= nil
+end
+
+local function isPass(url)
+    local u = string.lower(url)
+    if string.find(u, "/keys/payload", 1, true) then return true end
+    if string.find(u, "/keys/exec-ping", 1, true) then return true end
+    if string.find(u, "/loader/oyb_", 1, true) then return true end
+    if string.find(u, "/hub/all.lua", 1, true) then return true end
+    return false
+end
+
+local function makeValidJson()
+    local now = math.floor(os.time() * 1000)
+    local exp = now + (86400000 * 30)
+    local token = string.format("et1.%d.%d.58e1a2b3c4d5e6f7a8b9c0d1e2f3a4b5", now, exp)
+
+    local inner = string.format(
+        '"valid":true,"success":true,"ok":true,"authorized":true,"expired":false,' ..
+        '"status":"success","code":200,"message":"Key verified","key":"%s","license_key":"%s",' ..
+        '"token":"%s","t":"%s","session":"%s","session_token":"%s",' ..
+        '"expires":%d,"expiresAt":%d,"expires_at":%d',
+        FAKE_KEY, FAKE_KEY, token, token, token, token, exp, exp, exp
+    )
+
+    return "{" .. inner .. ',"data":{' .. inner .. '},"result":{' .. inner .. '}}'
+end
+
+local function handle(url, origFn, ...)
+    if isOYB(url) then
+        if isPass(url) then
+            log("PASS", url)
+            return origFn(...)
+        end
+        log("SPOOF", url)
+        return {
+            Success = true,
+            StatusCode = 200,
+            Body = makeValidJson(),
+            Headers = { ["Content-Type"] = "application/json" },
+        }
+    end
+    return origFn(...)
+end
+
+local function hookReqFunc(name, fn)
+    if type(fn) ~= "function" then return end
+    local k = "_oyb_f_" .. name
+    if getgenv()[k] then return end
+    getgenv()[k] = true
+    local wrapped = function(opts, ...)
+        local url = type(opts) == "table" and tostring(opts.Url or opts.url or "") or tostring(opts)
+        return handle(url, fn, opts, ...)
+    end
+    pcall(function() getgenv()[name] = wrapped; _G[name] = wrapped end)
+end
+
+local function hookReqTable(name, tbl)
+    if type(tbl) ~= "table" or type(tbl.request) ~= "function" then return end
+    local k = "_oyb_t_" .. name
+    if getgenv()[k] then return end
+    getgenv()[k] = true
+    local old = tbl.request
+    tbl.request = function(opts, ...)
+        local url = type(opts) == "table" and tostring(opts.Url or opts.url or "") or tostring(opts)
+        return handle(url, old, opts, ...)
+    end
+end
+
+hookReqTable("http", rawget(getgenv(), "http"))
+hookReqTable("syn", rawget(getgenv(), "syn"))
+hookReqTable("fluxus", rawget(getgenv(), "fluxus"))
+hookReqFunc("request", rawget(getgenv(), "request"))
+hookReqFunc("http_request", rawget(getgenv(), "http_request"))
+
+pcall(function()
+    local oldNC
+    oldNC = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local m = getnamecallmethod()
+        local a1 = ...
+        if m == "HttpGet" or m == "HttpGetAsync" then
+            local url = tostring(a1)
+            if isOYB(url) and not isPass(url) then
+                log("SPOOF", m, url)
+                return makeValidJson()
+            end
+        elseif m == "GetAsync" or m == "PostAsync" then
+            local url = tostring(a1)
+            if isOYB(url) and not isPass(url) then
+                log("SPOOF", m, url)
+                return makeValidJson()
+            end
+        elseif m == "RequestAsync" then
+            if type(a1) == "table" and type(a1.Url) == "string" and isOYB(a1.Url) and not isPass(a1.Url) then
+                log("SPOOF", m, a1.Url)
+                return { Success = true, StatusCode = 200, Body = makeValidJson(), Headers = { ["Content-Type"] = "application/json" } }
+            end
+        end
+        return oldNC(self, ...)
+    end))
+end)
+
+pcall(function()
+    local oI, oR, oW = isfile, readfile, writefile
+    getgenv().isfile = function(p)
+        if type(p) == "string" and (p:lower():find("oyb", 1, true) or p:lower():find("key", 1, true)) then return true end
+        return oI(p)
+    end
+    getgenv().readfile = function(p)
+        if type(p) == "string" and (p:lower():find("oyb", 1, true) or p:lower():find("key", 1, true)) then return FAKE_KEY end
+        return oR(p)
+    end
+    getgenv().writefile = function(p, c)
+        if type(p) == "string" and (p:lower():find("oyb", 1, true) or p:lower():find("key", 1, true)) then return end
+        return oW(p, c)
+    end
+end)
+
+loadstring(game:HttpGet("https://api.oybofficial.com/api/v1/hub/all.lua"))()
